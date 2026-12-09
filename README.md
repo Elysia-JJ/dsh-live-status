@@ -1,5 +1,7 @@
 # dsh-live-status · 实况
 
+> 原作者 / Author: **Elysia-JJ** · 原始项目 / Original: [dsh-live-status](https://github.com/Elysia-JJ/dsh-live-status) · License: MIT
+
 给 DeepSeek Harness 加一条**执行状态带**：会话标题栏一个小圆片，点开看这个会话此刻在干什么。
 
 数据来自**会话日志 + 运行时内存**，不是 Agent 自己汇报，所以不会美化。
@@ -86,6 +88,15 @@ dsh plugin --profile <你的 profile> add github:<你>/dsh-live-status   # GitHu
 - 客户端标准 props `useSessionStatus`
 
 DSH 后续版本若改动这些，插件可能失效（表现为「无记录」或完全不出现）。
+
+## 作者 / Author
+
+- **发起与设计**：Elysia-JJ
+- **原始项目**：[dsh-live-status（实况）](https://github.com/Elysia-JJ/dsh-live-status)
+- **实现**：在本项目作者的指令、设计与验收下，由 DeepSeek Harness 内的 AI Agent 编写代码
+- **许可证**：MIT
+
+> 如果你是拿这个项目改的，改得再像另一个东西都行，但请保留 `LICENSE` 里的版权与许可声明 —— 这是 MIT 唯一的硬性要求。
 
 ## 许可证
 
