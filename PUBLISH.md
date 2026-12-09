@@ -48,7 +48,24 @@ npm pack
 
 **Release 的意义**：别人能看到“这是个有版本记录的项目”，而不是一次性代码；也方便别人引用具体版本。
 
-## 7. 别忘的几条
+## 7. 提交信息规范
+
+采用 Conventional Commits，英文、一句话、说清做了什么：
+
+```
+feat: add live session status bar
+fix: keep panel position when sidebar is open
+docs: update project attribution
+refactor: split watcher into modules
+chore: bump version to 1.1.6
+```
+
+- 前缀只用 `feat` / `fix` / `docs` / `refactor` / `chore` / `test`
+- 不用句号结尾，不加 emoji，不写“优化”这种空话
+- 一条提交只做一件事；改版本号单独一条 `chore: bump version to x.y.z`
+- **不重写已公开的历史**，风格从下一条提交开始统一
+
+## 8. 别忘的几条
 
 - 兼容性只在验证过的 DSH 版本上声明，别写“支持所有版本”
 - 别人的名字 / 仓库 / 代码不要写进 README 做对比
