@@ -1,6 +1,6 @@
 {
   "name": "dsh-live-status",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "type": "module",
   "description": "给 DeepSeek Harness 加一条执行状态带：实况 进行中 N 秒 / 进程 / 计划 / 异常 / 最近动作",
   "main": "./index.js",

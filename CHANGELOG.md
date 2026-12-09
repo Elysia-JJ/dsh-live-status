@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.5
+- 面板底部加出处：`实况 · by Elysia-JJ · GitHub · MIT`，可点击跳仓库
+- LICENSE 明确写作「Elysia-JJ and contributors」，并附原始仓库地址
+- README 增加作者 / 原始项目小节
+- 新增 `PUBLISH.md`：发版流程（改版本 → 写 CHANGELOG → 验证 → tag → Release）
+
 ## 1.1.4
 - 顶部改为「实况 进行中 N 秒 [实时]」，N 是**这一轮的总时长**；「进程」右边仍是当前动作的时长
 - 第 1 栏改名：进行 → **进程**

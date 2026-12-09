@@ -605,6 +605,33 @@ window.__ModuleLoader__.load({
               ),
             )
           : null,
+        h(
+          'div',
+          {
+            style: {
+              marginTop: 10,
+              paddingTop: 6,
+              borderTop: '1px solid ' + C.border,
+              fontSize: 10,
+              color: C.muted,
+              display: 'flex',
+              gap: 6,
+              alignItems: 'baseline',
+            },
+          },
+          h('span', null, '实况 · by Elysia-JJ'),
+          h(
+            'a',
+            {
+              href: 'https://github.com/Elysia-JJ/dsh-live-status',
+              target: '_blank',
+              rel: 'noreferrer',
+              style: { color: C.muted, textDecoration: 'underline' },
+            },
+            'GitHub',
+          ),
+          h('span', { style: { marginLeft: 'auto' } }, 'MIT'),
+        ),
       );
 
       return h('span', { ref: wrapRef, style: { display: 'inline-flex' } }, chip, panel);
