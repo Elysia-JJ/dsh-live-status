@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WATCHER = path.join(HERE, 'watcher.mjs');
 
-// 跨平台的数据目录：Windows 用 LOCALAPPDATA，macOS 用 Application Support，其余用 ~/.local/share
 export function dataDir() {
   const home = os.homedir();
   if (process.platform === 'win32') {
@@ -31,7 +30,6 @@ function diag(msg) {
   }
 }
 
-// Loader 只认数组形式（见 dsh-doc host-plugin.md：export const inject = ['tools']）
 export const inject = ['connection'];
 
 function findNode() {
@@ -47,7 +45,6 @@ function findNode() {
   } catch {
     /* 没有运行目录 */
   }
-
   candidates.push(process.execPath, 'node');
 
   for (const c of candidates) {
@@ -66,13 +63,23 @@ function safeSid(raw) {
   return String(raw || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
 }
 
+function readJson(file) {
+  try {
+    return fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 宿主端做两件事：
- * 1) 暴露 GET /api/live-status?sid=<会话id|_summary> —— 客户端不需要知道任何磁盘路径
- * 2) 把采集器挂在 DSH 生命周期上，DSH 起它就起，DSH 退它就退
+ * 宿主端职责：
+ * 1) GET /api/live-status?sid=<会话id|_summary> —— 客户端不需要知道任何磁盘路径
+ * 2) 采集器生命周期托管：随 DSH 启动、退出时回收；异常退出按退避重启（最多 5 次）
  */
 export function apply(ctx) {
-  diag('apply() 进入；node=' + process.version + ' execPath=' + process.execPath);
+  diag('apply() 进入；node=' + process.version);
+
+  // —— HTTP 路由 ——
   try {
     const conn = ctx && ctx.connection;
     diag('connection 可用=' + !!(conn && conn.fetch && typeof conn.fetch.register === 'function'));
@@ -91,22 +98,17 @@ export function apply(ctx) {
                 sid = '';
               }
               const name = sid === '_summary' ? '_summary.json' : safeSid(sid) + '.json';
-              const file = path.join(OUT, name);
-              try {
-                const body = fs.readFileSync(file, 'utf8');
-                return new Response(body, {
-                  status: 200,
-                  headers: {
-                    'content-type': 'application/json; charset=utf-8',
-                    'cache-control': 'no-store',
-                  },
-                });
-              } catch {
+              const body = readJson(path.join(OUT, name));
+              if (body === null) {
                 return new Response('{"missing":true}', {
                   status: 404,
-                  headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+                  headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
                 });
               }
+              return new Response(body, {
+                status: 200,
+                headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+              });
             },
           }),
         'live-status: /api/live-status',
@@ -116,21 +118,56 @@ export function apply(ctx) {
     diag('注册路由失败: ' + (e && e.message));
   }
 
+  // —— 采集器托管（带退避重启）——
   ctx.effect(() => {
     let child = null;
-    try {
-      diag('准备启动采集器；watcher 存在=' + fs.existsSync(WATCHER) + '  node=' + findNode());
-      if (fs.existsSync(WATCHER)) {
+    let disposed = false;
+    let attempts = 0;
+    let timer = null;
+    const BACKOFF = [2000, 5000, 10000, 20000, 40000];
+
+    const start = () => {
+      if (disposed) return;
+      try {
+        if (!fs.existsSync(WATCHER)) {
+          diag('watcher.mjs 不存在，跳过');
+          return;
+        }
         child = spawn(findNode(), [WATCHER], { stdio: 'ignore', windowsHide: true });
-        child.on('error', (err) => diag('spawn error: ' + (err && err.message)));
-        child.on('exit', (code) => diag('采集器退出 code=' + code));
-        diag('已发起 spawn，pid=' + (child && child.pid));
+        diag('已发起 spawn，pid=' + (child && child.pid) + ' attempt=' + attempts);
+      } catch (e) {
+        diag('spawn 抛错: ' + (e && e.message));
+        child = null;
       }
-    } catch (e) {
-      diag('spawn 抛错: ' + (e && e.message));
-      child = null;
-    }
+      if (!child) return;
+
+      child.on('error', (err) => diag('spawn error: ' + (err && err.message)));
+      child.on('exit', (code, signal) => {
+        diag('采集器退出 code=' + code + ' signal=' + signal + ' disposed=' + disposed);
+        child = null;
+        if (disposed) return;
+        // code=0 是采集器主动退出（已有实例持有锁），不是崩溃，不重试
+        if (code === 0 && !signal) {
+          diag('正常退出（可能已有其它实例在跑），不再重启');
+          return;
+        }
+        if (attempts >= BACKOFF.length) {
+          diag('重启次数用尽，停止重启');
+          return;
+        }
+        const wait = BACKOFF[attempts++];
+        diag('将在 ' + wait + 'ms 后重启（第 ' + attempts + ' 次）');
+        timer = setTimeout(start, wait);
+      });
+    };
+
+    start();
+
     return () => {
+      disposed = true;
+      if (timer) {
+        try { clearTimeout(timer); } catch { /* 忽略 */ }
+      }
       try {
         if (child) child.kill();
       } catch {
