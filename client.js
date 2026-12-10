@@ -23,20 +23,8 @@ window.__ModuleLoader__.load({
       unknown: { word: '状态未知', color: 'var(--dsh-muted, #8b95a5)' },
     };
 
-    // 主题：优先用宿主 CSS 变量；宿主没提供时按系统深浅色偏好给一套回退
-    function hostProvidesTheme() {
-      try {
-        return !!getComputedStyle(document.body).getPropertyValue('--dsh-surface').trim();
-      } catch { return false; }
-    }
-
-    function prefersLight() {
-      try {
-        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
-      } catch { return false; }
-    }
-
-    const LIGHT = !hostProvidesTheme() && prefersLight();
+    // 配色：默认深色；宿主如果提供了 CSS 变量则优先用宿主的
+    const LIGHT = false;
 
     const C = {
       green: 'var(--dsh-success, ' + (LIGHT ? '#16a34a' : '#22c55e') + ')',
@@ -47,6 +35,7 @@ window.__ModuleLoader__.load({
       border: 'var(--dsh-border, ' + (LIGHT ? 'rgba(0,0,0,0.14)' : 'rgba(127,127,127,0.28)') + ')',
       panel: 'var(--dsh-surface, ' + (LIGHT ? 'rgba(255,255,255,0.98)' : 'rgba(24,26,32,0.97)') + ')',
       text: 'var(--dsh-text, ' + (LIGHT ? '#1f2933' : '#e8ecf3') + ')',
+      quote: LIGHT ? '#7c5a12' : '#9aa7bb',
       shadow: LIGHT ? '0 12px 32px rgba(15,23,42,0.18)' : '0 12px 32px rgba(0,0,0,0.35)',
     };
 
@@ -327,11 +316,23 @@ window.__ModuleLoader__.load({
           setPos((p) => clampPos(p.left + dx, p.top + dy));
         };
         const up = () => { dragRef.current = null; };
+        // 双击面板外面的空白处关闭
+        const dbl = (e) => {
+          if (wrapRef.current && wrapRef.current.contains(e.target)) return;
+          setOpen(false);
+        };
+        const esc = (e) => {
+          if (e.key === 'Escape') setOpen(false);
+        };
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', up);
+        document.addEventListener('dblclick', dbl, true);
+        document.addEventListener('keydown', esc, true);
         return () => {
           window.removeEventListener('mousemove', move);
           window.removeEventListener('mouseup', up);
+          document.removeEventListener('dblclick', dbl, true);
+          document.removeEventListener('keydown', esc, true);
         };
       }, [open]);
 
@@ -391,7 +392,7 @@ window.__ModuleLoader__.load({
       const jobSection = jobRows.length
         ? h(
             Block,
-            { index: '3', title: '后台任务', suffix: h('span', { style: { color: C.muted, marginLeft: 6 } }, jobRows.length + ' 个') },
+            { index: '5', title: '后台任务', suffix: h('span', { style: { color: C.muted, marginLeft: 6 } }, jobRows.length + ' 个') },
             jobRows.slice(0, 6).map((j, i) => {
               const started = j.startedAt ? nowSec(j.startedAt) : null;
               const running = j.status === 'running';
@@ -530,6 +531,13 @@ window.__ModuleLoader__.load({
           data && data.doing && data.doing.detail
             ? h('div', { style: { fontWeight: 600 } }, data.doing.detail)
             : null,
+          data && data.speech
+            ? h(
+                'div',
+                { style: { color: C.quote, fontSize: 11, fontStyle: 'italic', marginTop: 2 } },
+                '「' + String(data.speech).replace(/^「|」$/g, '') + '」',
+              )
+            : null,
         ),
 
         h(
@@ -542,11 +550,9 @@ window.__ModuleLoader__.load({
           h(Row, { label: '日志', value: data && data.lastEventAt ? fmtAge(nowSec(data.lastEventAt)) + '前' : '—' }),
         ),
 
-        jobSection,
-
         h(
           Block,
-          { index: jobRows.length ? '4' : '3', title: '计划' },
+          { index: '3', title: '计划' },
           data && data.plan && data.plan.length
             ? h(
                 'div',
@@ -566,7 +572,7 @@ window.__ModuleLoader__.load({
 
         h(
           Block,
-          { index: jobRows.length ? '5' : '4', title: '异常' },
+          { index: '4', title: '异常' },
           data && data.errors && data.errors.length
             ? h(
                 'div',
@@ -590,6 +596,8 @@ window.__ModuleLoader__.load({
               ),
             )
           : null,
+
+        jobSection,
 
         h(
           'div',

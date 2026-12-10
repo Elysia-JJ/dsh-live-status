@@ -563,6 +563,17 @@ function runOnce() {
 
       attachFileProgress(data.jobs || [], now);
 
+      // 独白：只做语气，不参与任何判定
+      const planDone = (data.plan || []).filter((p) => p.state === 'done').length;
+      data.speech = speechFor(
+        data.runState,
+        data.actionName,
+        data.turnStartedAt ? Math.round((now - data.turnStartedAt) / 1000) : null,
+        planDone,
+        (data.plan || []).length,
+        (data.errors || []).length > 0,
+      );
+
       // 采集器自己的心跳：每次都刷新（客户端据此判断"采集器是否在线"）
       data.collectorAt = now;
       data.logUpdatedAt = st.mtimeMs;
@@ -676,6 +687,28 @@ function judgeHealth(d, now = Date.now()) {
     return { key: 'suspect', evidence: [...evidence, '工具执行超过 10 分钟且无新事件'] };
   }
   return { key: 'ok', evidence };
+}
+
+/** 进程栏里的那一句内心独白：只是语气，不参与状态判定，也不写进证据 */
+function speechFor(runState, actionName, ageSec, planDone, planTotal, hasError) {
+  const pick = (arr, seed) => arr[Math.abs(seed) % arr.length];
+  const seed = (ageSec || 0) + (actionName ? actionName.length * 7 : 0) + planDone * 13;
+
+  if (actionName === 'subagent' || actionName === 'subagent_fork') return '亿万鲸子，冲锋！';
+  if (hasError) return pick(['「这里报错，我看看」', '「先别慌，查一下」', '「这条不对，重来」'], seed);
+  if (runState === 'idle') return pick(['「收工」', '「这轮就这样」', '「先放着」'], seed);
+  if (runState === 'post-tool') return pick(['「结果拿到了」', '「嗯，跟我想的一样」', '「数据不错」'], seed);
+  if (runState === 'tool') {
+    if (actionName === 'pwsh' || actionName === 'bash') return pick(['「跑一下」', '「先看看它怎么说」', '「试一次」'], seed);
+    if (actionName === 'read' || actionName === 'grep' || actionName === 'glob') return pick(['「翻一下」', '「找找看」'], seed);
+    if (actionName === 'write' || actionName === 'edit') return pick(['「改这里」', '「补上」'], seed);
+    if (actionName === 'web_search' || actionName === 'web_fetch') return pick(['「查一下」', '「看看别人怎么做的」'], seed);
+    return pick(['「动手」', '「来吧」'], seed);
+  }
+  if (planTotal && planDone >= planTotal) return pick(['「都做完了，收个尾」'], seed);
+  if (ageSec !== null && ageSec > 180) return pick(['「这块有点难」', '「慢慢来」'], seed);
+  if (ageSec !== null && ageSec > 45) return pick(['「想清楚再动」', '「别急」'], seed);
+  return pick(['「先想一下」', '「让我看看」', '「嗯……」'], seed);
 }
 
 export { derive, judgeHealth, redact, argsSummary, commandWord, attachFileProgress, guessOutputPath };
