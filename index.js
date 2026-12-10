@@ -24,6 +24,7 @@ const LOG = path.join(dataDir(), 'host.log');
 function diag(msg) {
   try {
     fs.mkdirSync(dataDir(), { recursive: true });
+    if(fs.existsSync(LOG) && fs.statSync(LOG).size>1024*1024) fs.renameSync(LOG,LOG+'.old');
     fs.appendFileSync(LOG, new Date().toISOString() + '  ' + msg + '\n', 'utf8');
   } catch {
     /* 忽略 */
@@ -77,7 +78,7 @@ function readJson(file) {
  * 2) 采集器生命周期托管：随 DSH 启动、退出时回收；异常退出按退避重启（最多 5 次）
  */
 export function apply(ctx) {
-  diag('apply() 进入；node=' + process.version);
+  diag('apply() 进入；plugin=1.2.0-rc.12；node=' + process.version);
 
   // —— HTTP 路由 ——
   try {
@@ -97,6 +98,7 @@ export function apply(ctx) {
               } catch {
                 sid = '';
               }
+              if(sid !== '_summary' && (!sid || safeSid(sid)!==sid)) return new Response('{"missing":true}',{status:404});
               const name = sid === '_summary' ? '_summary.json' : safeSid(sid) + '.json';
               const body = readJson(path.join(OUT, name));
               if (body === null) {
@@ -118,61 +120,44 @@ export function apply(ctx) {
     diag('注册路由失败: ' + (e && e.message));
   }
 
-  // —— 采集器托管（带退避重启）——
-  ctx.effect(() => {
-    let child = null;
-    let disposed = false;
-    let attempts = 0;
-    let timer = null;
-    const BACKOFF = [2000, 5000, 10000, 20000, 40000];
+  // Unexpected clean exits also need recovery (old watcher can still own the lock during upgrade).
+  ctx.effect(() => superviseWatcher({
+    launch: () => {
+      if (!fs.existsSync(WATCHER)) throw new Error('watcher.mjs missing');
+      return spawn(findNode(), [WATCHER], { stdio: 'ignore', windowsHide: true });
+    }, log: diag,
+  }), 'live-status: watcher');
+}
 
-    const start = () => {
-      if (disposed) return;
-      try {
-        if (!fs.existsSync(WATCHER)) {
-          diag('watcher.mjs 不存在，跳过');
-          return;
-        }
-        child = spawn(findNode(), [WATCHER], { stdio: 'ignore', windowsHide: true });
-        diag('已发起 spawn，pid=' + (child && child.pid) + ' attempt=' + attempts);
-      } catch (e) {
-        diag('spawn 抛错: ' + (e && e.message));
-        child = null;
-      }
-      if (!child) return;
-
-      child.on('error', (err) => diag('spawn error: ' + (err && err.message)));
-      child.on('exit', (code, signal) => {
-        diag('采集器退出 code=' + code + ' signal=' + signal + ' disposed=' + disposed);
-        child = null;
-        if (disposed) return;
-        // code=0 是采集器主动退出（已有实例持有锁），不是崩溃，不重试
-        if (code === 0 && !signal) {
-          diag('正常退出（可能已有其它实例在跑），不再重启');
-          return;
-        }
-        if (attempts >= BACKOFF.length) {
-          diag('重启次数用尽，停止重启');
-          return;
-        }
-        const wait = BACKOFF[attempts++];
-        diag('将在 ' + wait + 'ms 后重启（第 ' + attempts + ' 次）');
-        timer = setTimeout(start, wait);
-      });
-    };
-
-    start();
-
-    return () => {
-      disposed = true;
-      if (timer) {
-        try { clearTimeout(timer); } catch { /* 忽略 */ }
-      }
-      try {
-        if (child) child.kill();
-      } catch {
-        /* 忽略 */
-      }
-    };
-  }, 'live-status: watcher');
+// No forced takeover of a live PID. Retry for a bounded window; reset budget only after sustained uptime.
+export function superviseWatcher({launch, log=()=>{}, schedule=setTimeout, cancel=clearTimeout, now=Date.now, backoff=[2000,5000,10000,20000,40000], stableMs=60000}) {
+  let child=null, disposed=false, attempts=0, timer=null;
+  const retry=()=>{
+    if(disposed || timer!==null) return;
+    if(attempts>=backoff.length){log('watcher retry budget exhausted; verify old watcher/lock before reloading');return;}
+    const delay=backoff[attempts++];
+    timer=schedule(()=>{timer=null;start();},delay);
+  };
+  const start=()=>{
+    if(disposed || child) return;
+    const started=now();
+    try { child=launch(); log('watcher spawn pid='+child.pid+' attempt='+attempts); }
+    catch(e){child=null;log('watcher spawn failed');retry();return;}
+    const current=child;
+    current.on('error',()=>log('watcher spawn error'));
+    current.once('close',(code,signal)=>{
+      if(child!==current)return;
+      child=null;
+      log('watcher closed code='+code+' signal='+signal);
+      if(disposed)return;
+      if(now()-started>=stableMs)attempts=0;
+      retry(); // code=0 can mean lock contention, not a healthy service shutdown.
+    });
+  };
+  start();
+  return ()=>{
+    disposed=true;
+    if(timer!==null){cancel(timer);timer=null;}
+    try{if(child)child.kill();}catch{}
+  };
 }

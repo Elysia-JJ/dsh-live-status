@@ -5,11 +5,14 @@
 // - 所有时长都用「绝对起始时间」表达，客户端自己算差值，刷新/切会话不重置
 // - 原子写：先写 .tmp 再 rename，客户端永远读不到半截 JSON
 // - 缓存有界：会话缓存按最近访问时间淘汰
-// - 不生成任何拟人独白（可能造成状态误判）
+// - 独白仅描述已观测事件，不参与状态判定
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { healthOf, jobHealth } from './health.mjs';
+import { commandKind, jobCommandKind, toolActivity, activityOf, recentCue }  from './activity.mjs';
+import { narrativeFor, narrativeFile } from './narrative.mjs';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.join(os.homedir(), '.dsh', 'sessions');
@@ -28,7 +31,7 @@ function dataDir() {
 const OUT = path.join(dataDir(), 'sessions');
 const LOCK = path.join(dataDir(), 'watcher.pid');
 
-const TAIL_FRAMES = 320;
+// Read all complete frames on changed logs to preserve long-running job registrations.
 const MAGIC = [0x28, 0xb5, 0x2f, 0xfd];
 const CYCLE_MS = 3000;
 
@@ -67,13 +70,13 @@ function clip(s, n) {
 /** 脱敏：命令/错误里可能出现 token、key、认证头 */
 function redact(s) {
   let out = String(s ?? '');
-  // 认证头：连 scheme 一起吃掉，避免只替换 scheme 留下 token
-  out = out.replace(/\b(Authorization|Cookie|Set-Cookie)\s*[:=]\s*(?:Bearer|Basic|Token)?\s*[^\s"',;]+/gi, '$1: <redacted>');
-  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/g, 'Bearer <redacted>');
+  // Fail closed for credential-bearing headers and URL query strings.
+  out = out.replace(/\b(Authorization|Cookie|Set-Cookie|Proxy-Authorization)\s*[:=]\s*[^"'\r\n]*/gi, '$1: <redacted>');
+  out = out.replace(/(https?:\/\/)[^\s/"'@]+:[^\s/"'@]+@/gi, '$1<redacted>@');
+  out = out.replace(/(https?:\/\/[^\s"'<>?]+)\?[^\s"'<>]*/gi, '$1?<redacted>');
+  out = out.replace(/Bearer\s+[^\s"',;]+/gi, 'Bearer <redacted>');
   out = out.replace(/(sk|pk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}/g, '<redacted-key>');
-  out = out.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key)\s*[:=]\s*)["']?[^\s"',;&]{4,}/gi, '$1<redacted>');
-  // URL 里的 query token / key
-  out = out.replace(/([?&](?:token|key|api_key|apikey|access_token|sig|signature)=)[^&\s"']+/gi, '$1<redacted>');
+  out = out.replace(/((?:[\w-]*(?:api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key|credential)[\w-]*)\s*(?:[:=]\s*|\s+))(?:"[^"]*"|'[^']*'|[^\s"',;&]+)/gi, '$1<redacted>');
   return out;
 }
 
@@ -113,13 +116,13 @@ function parseLines(text) {
 function readTail(file) {
   let buf;
   try { buf = fs.readFileSync(file); } catch { return []; }
-  const pos = frameOffsets(buf, TAIL_FRAMES, true);
-  let out = '';
+  const pos = frameOffsets(buf, Infinity, true);
+  const chunks = [];
   for (let k = 0; k < pos.length; k++) {
     const seg = buf.subarray(pos[k], k + 1 < pos.length ? pos[k + 1] : buf.length);
-    try { out += zlib.zstdDecompressSync(seg).toString('utf8'); } catch { /* 半截帧 */ }
+    try { chunks.push(zlib.zstdDecompressSync(seg).toString('utf8')); } catch { /* 半截帧 */ }
   }
-  return parseLines(out);
+  return parseLines(chunks.join(''));
 }
 
 function readHeadTitle(file) {
@@ -167,9 +170,15 @@ function derive(sid, events, logUpdatedAt) {
   let lastStep = 0;
   let title = '';
   let todos = null;
+  let planUpdatedAt = 0;
+  let recentActivity = null;
+  let recentDispatch = null;
   let lastSay = '';
   let lastTool = null;
   let lastActionResultAt = 0;
+  let lastResult = null;
+  let failureStreak = 0;
+  let failedTool = null;
   let actionStartedAt = 0;
   let actionName = '';
   const errs = [];
@@ -181,7 +190,7 @@ function derive(sid, events, logUpdatedAt) {
     if (!e.time || nowMs - e.time > FRESH_MS) return false;
     const t = e.data?.turn;
     if (typeof t === 'number' && maxTurn >= 0) return t === maxTurn;
-    return true;
+    return maxTurn < 0 || curTurn === maxTurn;
   };
 
   for (const e of events) {
@@ -191,9 +200,11 @@ function derive(sid, events, logUpdatedAt) {
 
     switch (e.type) {
       case 'turn/start':
+        pending.clear(); lastTool = null; lastActionResultAt = 0; lastStep = 0; todos = null; planUpdatedAt = 0; recentActivity = null; recentDispatch = null; lastSay = ''; lastResult = null; failureStreak = 0; failedTool = null;
         turnStartedAt = e.time || 0;
         break;
       case 'turn/end':
+        pending.clear();
         lastTurnEndAt = e.time || 0;
         break;
       case 'step/start':
@@ -203,19 +214,20 @@ function derive(sid, events, logUpdatedAt) {
         if (e.data?.title) title = e.data.title;
         break;
       case 'todo/write':
-        if (Array.isArray(e.data?.todos) && (curTurn === maxTurn || maxTurn < 0)) todos = e.data.todos;
+        if (Array.isArray(e.data?.todos) && (curTurn === maxTurn || maxTurn < 0)) { todos = e.data.todos; planUpdatedAt = e.time || 0; }
         break;
       case 'assistant/message': {
-        const c = e.data?.message?.content || [];
-        const txt = c.filter((x) => x.type === 'text').map((x) => x.text || '').join(' ').trim();
+        const c = Array.isArray(e.data?.message?.content) ? e.data.message.content : [];
+        const txt = c.filter((x) => x?.type === 'text').map((x) => x.text || '').join(' ').trim();
         if (txt) lastSay = txt;
         break;
       }
       case 'tool/call': {
         lastTool = e.data;
         const id = e.data?.callId;
-        if (id) pending.set(id, { name: e.data?.name || '', time: e.time || 0 });
+        if (id && (evTurn === undefined || evTurn === maxTurn)) pending.set(id, { name: e.data?.name || '', time: e.time || 0, args: e.data?.arguments });
         if (sameTurn(e)) {
+          if (['subagent','subagent_fork'].includes(e.data?.name)) recentDispatch = { at:e.time, callId:id || '', name:e.data.name };
           actions.push({
             name: e.data?.name || '',
             verb: verbOf(e.data?.name),
@@ -229,10 +241,29 @@ function derive(sid, events, logUpdatedAt) {
       }
       case 'tool/result': {
         const id = e.data?.message?.toolCallId;
-        if (id) pending.delete(id);
-        lastActionResultAt = e.time || lastActionResultAt;
+        if (evTurn === undefined || evTurn === maxTurn) {
+          const call = id ? pending.get(id) : null;
+          if (call && e.time && call.time && e.time >= call.time) {
+            let a; try { a=typeof call.args==='string'?JSON.parse(call.args):call.args; } catch {}
+            const kind=toolActivity(call.name,typeof a?.command==='string'?a.command:'');
+            if (['read','modify','search','collaborate','download','test','draw','plan','deliver'].includes(kind)) {
+              const rawTarget=a?.file_path??a?.path;
+              const target=['read','modify'].includes(kind)&&typeof rawTarget==='string'&&redact(rawTarget)===rawTarget?narrativeFile(rawTarget):'';
+              recentActivity={kind,at:e.time,startedAt:call.time,callId:id,name:call.name,target,ok:typeof e.data?.message?.isError==='boolean'?!e.data.message.isError:null};
+            }
+            if (recentDispatch?.callId===id && e.data?.message?.isError===true) recentDispatch=null;
+          }
+          if (call && typeof e.data?.message?.isError === 'boolean' && e.time) {
+            const ok = !e.data.message.isError;
+            const recovered = ok && failedTool === call.name && failureStreak > 0;
+            failureStreak = ok ? 0 : failureStreak + 1;
+            failedTool = ok ? null : call.name;
+            lastResult = { at:e.time, ok, failureStreak, recovered };
+          } else { lastResult = null; failureStreak = 0; failedTool = null; }
+          if (id) pending.delete(id); lastActionResultAt = e.time || lastActionResultAt;
+        }
         if (e.data?.message?.isError && sameTurn(e)) {
-          const body = (e.data.message.content || []).map((x) => x.text || '').join(' ');
+          const body = (Array.isArray(e.data.message.content) ? e.data.message.content : []).map((x) => x?.text || '').join(' ');
           errs.push({
             level: 'error',
             tool: toolLabel(lastTool?.name),
@@ -269,7 +300,7 @@ function derive(sid, events, logUpdatedAt) {
             rec.exitCode !== null
               ? rec.exitCode === 0
               : rec.status === 'completed'
-                ? true
+                ? null
                 : false;
         }
         if (d.error && sameTurn(e)) {
@@ -289,6 +320,7 @@ function derive(sid, events, logUpdatedAt) {
           jobs.set(d.jobId, {
             jobId: d.jobId,
             label: clip(redact(d.label || ''), 60),
+            activityKind: jobCommandKind(d.label),
             rawLabel: redact(d.label || ''), // 仅供内部解析输出路径，不下发给客户端
             startedAt: d.startedAt || e.time || 0,
             finishedAt: 0,
@@ -322,6 +354,14 @@ function derive(sid, events, logUpdatedAt) {
   else if (lastActionResultAt && lastEventAt === lastActionResultAt) runState = 'post-tool';
   else runState = 'thinking';
 
+  let command = '';
+  try { const a = typeof runningCall?.args === 'string' ? JSON.parse(runningCall.args) : runningCall?.args; command = typeof a?.command === 'string' ? a.command : ''; } catch {}
+  const activityKind = actionRunning ? toolActivity(actionName, command) : '';
+  let narrativeTarget = '';
+  if (['read','modify'].includes(activityKind) && ['read','write','edit'].includes(actionName)) {
+    try { const a=typeof runningCall.args==='string'?JSON.parse(runningCall.args):runningCall.args; const p=a?.file_path ?? a?.path; if(typeof p==='string' && redact(p)===p) narrativeTarget=narrativeFile(p); } catch {}
+  }
+  const actionArg = actionRunning ? clip(redact(argsSummary(typeof runningCall.args === 'object' ? JSON.stringify(runningCall.args) : runningCall.args, actionName)), 44) : '';
   const doing =
     actionRunning
       ? { title: '执行 ' + toolLabel(actionName), detail: lastStep ? '第 ' + lastStep + ' 步' : '' }
@@ -331,7 +371,7 @@ function derive(sid, events, logUpdatedAt) {
           ? { title: '处理工具结果', detail: lastStep ? '第 ' + lastStep + ' 步' : '' }
           : { title: '思考中', detail: lastStep ? '第 ' + lastStep + ' 步' : '' };
 
-  const plan = (todos || []).slice(0, 8).map((t) => ({
+  const plan = (todos || []).filter(t=>t && typeof t==='object').map((t) => ({
     title: clip(redact(t.content), 46),
     state: t.status === 'completed' ? 'done' : t.status === 'in_progress' ? 'doing' : 'todo',
   }));
@@ -344,28 +384,32 @@ function derive(sid, events, logUpdatedAt) {
   const endedJobs = allJobs
     .filter((j) => j.finishedAt)
     .sort((a, b) => b.finishedAt - a.finishedAt)
-    .slice(0, 5);
-  const pickedJobs = [...runningJobs, ...endedJobs].slice(0, 12);
+    ;
+  // Recent failures must not disappear just because five other jobs finish.
+  const retainedEnded = endedJobs.filter((j,i)=>i<5 || (j.finishedAt>=nowMs-120000 && j.ok===false));
+  const pickedJobs = [...runningJobs, ...retainedEnded];
 
   return {
     sessionId: sid,
-    title,
+    title: clip(redact(title), 100),
     turn: maxTurn,
     runState,
     turnStartedAt,
     actionStartedAt,
     actionName,
+    activityKind, actionArg, narrativeTarget, lastResult,
     doing,
     verb: actionRunning ? verbOf(actionName) : '',
-    plan,
+    plan, planUpdatedAt, recentActivity, recentDispatch,
     actions: actions.slice(-5),
-    lastSayPreview: clip(lastSay, 60),
+    lastSayPreview: clip(redact(lastSay), 60),
     lastEventAt,
     logUpdatedAt,
     collectorAt: nowMs,
     lastStep,
     jobs: pickedJobs.map((j) => ({
       jobId: j.jobId,
+      activityKind: j.activityKind,
       label: j.label,
       rawLabel: j.rawLabel || j.label, // 内部解析用，落盘前删除
       startedAt: j.startedAt,
@@ -377,7 +421,7 @@ function derive(sid, events, logUpdatedAt) {
       owner: j.owner,
       callId: j.callId,
     })),
-    errors: recentErrors.map(({ at, ...rest }) => rest),
+    errors: recentErrors,
   };
 }
 
@@ -391,13 +435,13 @@ function argsSummary(raw, toolName) {
     for (const k of order) {
       const v = o[k];
       if (typeof v === 'string') {
-        let s = v;
+        let s = redact(v);
         if (k === 'command') s = commandWord(s) || s;
         if (/[\\/]/.test(s) && s.length > 40) {
           const seg = s.split(/[\\/]/).filter(Boolean);
           s = '…/' + seg.slice(-2).join('/');
         }
-        parts.push(clip(s, 44));
+        parts.push(clip(redact(s), 44));
         if (prefer.includes(k)) break;
       } else if (Array.isArray(v)) parts.push(k + '[' + v.length + ']');
       else if (v && typeof v === 'object') parts.push(k + '{…}');
@@ -406,7 +450,7 @@ function argsSummary(raw, toolName) {
     }
     return parts.join(' · ');
   } catch {
-    return clip(raw, 40);
+    return clip(redact(raw), 40);
   }
 }
 
@@ -447,60 +491,31 @@ const fileTrack = new Map(); // jobId -> { size, at, speed }
 
 /** 从后台任务命令里推断输出文件（只认明确写了路径的） */
 function guessOutputPath(label) {
-  if (!label) return '';
-  const patterns = [
-    /(?:^|\s)(?:-o|--output|--out)\s+["']?([^\s"']+)/i,
-    /-OutFile\s+["']?([^\s"']+)/i,
-    /(?:>|--dir-out)\s*["']?([^\s"'|>]+)/,
-  ];
-  for (const re of patterns) {
-    const m = label.match(re);
-    if (m) return m[1];
-  }
-  return '';
+  const m = String(label || '').match(/(?:^|\s)(?:-o|--output|--out|-OutFile)\s+(?:"([^"]+)"|'([^']+)'|([^\s"'|>]+))|(?:^|\s)>\s*(?:"([^"]+)"|'([^']+)'|([^\s"'|>]+))/i);
+  const p = m?.slice(1).find(Boolean) || '';
+  return /[$%`]/.test(p) ? '' : p;
 }
 
-/** 给运行中的后台任务补上「输出文件增长」证据：只报已下载量与速度，不编百分比 */
-function attachFileProgress(jobList, now) {
+function attachFileProgress(jobList, now, sid = '') {
   for (const j of jobList) {
-    if (j.status !== 'running') continue;
+    const key = JSON.stringify([sid, j.jobId, j.startedAt]);
+    delete j.file;
+    if (j.status !== 'running') { fileTrack.delete(key); continue; }
     const p = guessOutputPath(j.rawLabel || j.label);
-    if (!p) continue;
+    // Never resolve relative paths against the collector's own working directory.
+    if (!p || !path.isAbsolute(p) || /[<>]/.test(p) || p.startsWith('\\\\') || p.startsWith('//')) { fileTrack.delete(key); continue; }
     let st;
-    try { st = fs.statSync(p); } catch { continue; }
-    if (!st.isFile()) continue;
-
-    const prev = fileTrack.get(j.jobId);
-    let speed = 0;
-    let lastGrowthAt = prev && prev.lastGrowthAt ? prev.lastGrowthAt : now;
-    if (prev) {
-      const dt = Math.max(0.5, (now - prev.at) / 1000);
-      const delta = st.size - prev.size;
-      const inst = delta > 0 ? delta / dt : 0;
-      speed = prev.speed ? prev.speed * 0.6 + inst * 0.4 : inst;
-      // 只有文件真的变大才更新「最近增长时间」，否则它应该持续变老
-      if (delta > 0 || st.size > 0 && !prev.lastGrowthAt) lastGrowthAt = now;
-    }
-    fileTrack.set(j.jobId, { size: st.size, at: now, speed, lastGrowthAt });
-
-    // 首次观测时文件就非空：可能是预分配 / 断点续传 / 别人的旧文件。
-    // 这种情况不能把 stat.size 当成"已下载量"，只能报"已观测到"。
-    const firstSize = prev ? prev.firstSize : st.size;
-    const fromEmpty = prev ? prev.fromEmpty : st.size === 0;
-    if (prev) prev.firstSize = firstSize;
-    else fileTrack.get(j.jobId).firstSize = firstSize;
-    fileTrack.get(j.jobId).fromEmpty = fromEmpty;
-
-    j.file = {
-      name: p.split(/[\\/]/).pop(),
-      sizeBytes: st.size,
-      // 只有从 0 开始增长的文件，size 才等价于"已下载"
-      precise: fromEmpty,
-      observedOnly: fromEmpty ? 0 : firstSize,
-      deltaBytes: prev ? Math.max(0, st.size - prev.size) : 0,
-      speedBps: Math.round(speed),
-      lastGrowthAt,
-    };
+    try { st = fs.statSync(p); } catch { fileTrack.delete(key); continue; }
+    if (!st.isFile()) { fileTrack.delete(key); continue; }
+    const identity = [p, st.dev, st.ino, st.birthtimeMs].join('|');
+    let prev = fileTrack.get(key);
+    if (prev && (prev.identity !== identity || st.size < prev.size)) prev = null;
+    const delta = prev ? Math.max(0, st.size-prev.size) : 0;
+    const speed = delta && now>prev.at ? Math.round(delta*1000/(now-prev.at)) : 0;
+    const lastGrowthAt = delta>0 ? now : prev?.lastGrowthAt || null;
+    fileTrack.set(key,{identity,size:st.size,at:now,lastGrowthAt});
+    // Logical length cannot establish transferred bytes, even if initially zero.
+    j.file = {name:clip(redact(path.basename(p)),100),sizeBytes:st.size,precise:false,observedOnly:st.size,deltaBytes:delta,speedBps:speed,lastGrowthAt};
   }
 }
 
@@ -509,8 +524,10 @@ function atomicWrite(file, text) {
   try {
     fs.writeFileSync(tmp, text, 'utf8');
     fs.renameSync(tmp, file);
+    return true;
   } catch {
     try { fs.unlinkSync(tmp); } catch { /* 忽略 */ }
+    return false;
   }
 }
 
@@ -539,7 +556,7 @@ function runOnce() {
     try { subs = fs.readdirSync(base); } catch { continue; }
 
     for (const sid of subs) {
-      if (!sid.startsWith('session-')) continue;
+      if (!/^session-[A-Za-z0-9_-]{1,72}$/.test(sid)) continue;
       const file = path.join(base, sid, 'session.v4.jsonl.zstd');
       let st;
       try { st = fs.statSync(file); } catch { continue; }
@@ -553,26 +570,16 @@ function runOnce() {
         if (!events.length) continue;
         try { data = derive(sid, events, st.mtimeMs); } catch { data = null; }
         if (!data) continue;
-        if (!data.title) data.title = readHeadTitle(file);
+        if (!data.title) data.title = clip(redact(readHeadTitle(file)),100);
         cache.set(file, { mtimeMs: st.mtimeMs, size: st.size, data });
       }
 
       // 活跃判定：日志 30 分钟内写过，或这一轮还没结束
-      const running = data.runState !== 'idle';
-      if (!running && now - st.mtimeMs > ACTIVE_MS) continue;
+      const running = data.runState !== 'idle' || (data.jobs || []).some(j=>j.status==='running');
+      if (!running && !(data.jobs || []).some(j=>j.status==='running') && now - st.mtimeMs > ACTIVE_MS) continue;
 
-      attachFileProgress(data.jobs || [], now);
-
-      // 独白：只做语气，不参与任何判定
-      const planDone = (data.plan || []).filter((p) => p.state === 'done').length;
-      data.speech = speechFor(
-        data.runState,
-        data.actionName,
-        data.turnStartedAt ? Math.round((now - data.turnStartedAt) / 1000) : null,
-        planDone,
-        (data.plan || []).length,
-        (data.errors || []).length > 0,
-      );
+      attachFileProgress(data.jobs || [], now, sid);
+      data.errors = (data.errors || []).filter(e=>e.at && now-e.at<=120000);
 
       // 采集器自己的心跳：每次都刷新（客户端据此判断"采集器是否在线"）
       data.collectorAt = now;
@@ -581,17 +588,16 @@ function runOnce() {
       // 落盘副本去掉 rawLabel（只用于内部解析输出路径），缓存里要保留供下轮使用
       const outData = {
         ...data,
-        jobs: (data.jobs || []).map(({ rawLabel, ...rest }) => rest),
+        jobs: (data.jobs || []).map(({ rawLabel, ...rest }) => ({...rest, health:jobHealth(rest,now)})),
       };
       outData.health = judgeHealth(outData, now);
+      outData.recentCue = recentCue(outData,now);
+      outData.speech = narrativeFor({data:outData,activity:activityOf(outData,null,false),rows:outData.jobs,healthKey:outData.health.key,now});
 
       const sig = JSON.stringify({ ...outData, collectorAt: 0 });
       const beatDue = now - (lastBeatAt.get(file) || 0) > 25000;
       if (lastSig.get(file) !== sig || beatDue) {
-        atomicWrite(path.join(OUT, sid + '.json'), JSON.stringify(outData, null, 2));
-        lastSig.set(file, sig);
-        lastBeatAt.set(file, now);
-        written++;
+        if (atomicWrite(path.join(OUT, sid + '.json'), JSON.stringify(outData, null, 2))) { lastSig.set(file, sig); lastBeatAt.set(file, now); written++; }
       }
 
       summary.push({
@@ -607,12 +613,16 @@ function runOnce() {
   }
 
   evictCache();
+  for (const [key,v] of fileTrack) if(now-v.at>120000) fileTrack.delete(key);
+  const activeIds = new Set(summary.map(x=>x.sid+'.json'));
+  // Cache entries for deleted logs must not survive indefinitely.
+  for (const file of cache.keys()) if (!fs.existsSync(file)) { cache.delete(file); lastSig.delete(file); lastBeatAt.delete(file); }
+  for (const name of fs.readdirSync(OUT)) if(name.startsWith('session-') && name.endsWith('.json') && !activeIds.has(name)) { try { fs.unlinkSync(path.join(OUT,name)); } catch {} }
 
   const sumFile = path.join(OUT, '_summary.json');
   const sumSig = JSON.stringify(summary);
-  if (lastSig.get('_summary') !== sumSig) {
-    atomicWrite(sumFile, JSON.stringify({ collectorAt: now, sessions: summary }, null, 2));
-    lastSig.set('_summary', sumSig);
+  if (lastSig.get('_summary') !== sumSig || now-(lastBeatAt.get('_summary')||0)>25000) {
+    if(atomicWrite(sumFile, JSON.stringify({ collectorAt: now, sessions: summary }, null, 2))) { lastSig.set('_summary', sumSig); lastBeatAt.set('_summary',now); }
   }
   return written;
 }
@@ -620,98 +630,23 @@ function runOnce() {
 // —— 启动 ——
 
 function acquireLock() {
-  fs.mkdirSync(dataDir(), { recursive: true });
-  let pid = 0;
-  try { pid = Number(fs.readFileSync(LOCK, 'utf8')); } catch { pid = 0; }
-  let fresh = false;
-  try { fresh = Date.now() - fs.statSync(LOCK).mtimeMs < 60000; } catch { fresh = false; }
-
-  if (fresh && pid && pid !== process.pid) {
-    try {
-      process.kill(pid, 0);
-      return false; // 已有实例活着
-    } catch { /* 陈旧 pid，接管 */ }
-  }
-  try { fs.writeFileSync(LOCK, String(process.pid), 'utf8'); } catch { /* 忽略 */ }
-  return true;
+  fs.mkdirSync(dataDir(), {recursive:true});
+  const claim = () => { try { fs.writeFileSync(LOCK,String(process.pid),{flag:'wx'}); return true; } catch(e) { if(e.code!=='EEXIST') throw e; return false; } };
+  if(claim()) return true;
+  const guard=LOCK+'.recover';
+  try { fs.mkdirSync(guard); } catch { return false; }
+  try {
+    let pid;
+    try { pid=Number(fs.readFileSync(LOCK,'utf8')); } catch { return claim(); }
+    if(!Number.isSafeInteger(pid)||pid<=0) return false; // malformed lock requires manual verification
+    try { process.kill(pid,0); return false; } catch(e) { if(e.code!=='ESRCH') return false; }
+    try { fs.unlinkSync(LOCK); } catch(e) { if(e.code!=='ENOENT') throw e; }
+    return claim();
+  } finally { try { fs.rmdirSync(guard); } catch {} }
 }
+function judgeHealth(d, now=Date.now()) { return healthOf(d,null,d?.jobs||[],now); }
 
-/**
- * 健康判定（纯函数，可单测）：只依据证据，无法判断就是 unknown。
- * 运行态和健康态是两件正交的事。
- */
-function judgeHealth(d, now = Date.now()) {
-  const evidence = [];
-  if (!d) return { key: 'unknown', evidence: ['没有状态数据'] };
-
-  const jobs = d.jobs || [];
-  const running = jobs.filter((j) => j.status === 'running');
-  const failed = jobs.filter(
-    (j) => j.status === 'failed' || j.status === 'killed' || j.ok === false,
-  );
-
-  if (running.length) {
-    // 只认「可观测的进展证据」：输出文件增长时间。
-    // 拿不到证据的任务不能算停滞，只能算未知（避免误伤长时间静默但正常的工作）。
-    const ages = [];
-    let noEvidence = 0;
-    for (const j of running) {
-      if (j.file && j.file.lastGrowthAt) ages.push(Math.round((now - j.file.lastGrowthAt) / 1000));
-      else noEvidence++;
-    }
-    if (!ages.length) {
-      return { key: 'unknown', evidence: ['后台任务 ' + running.length + ' 个运行中，但没有可观测的进展数据'] };
-    }
-    const best = Math.min(...ages);
-    evidence.push('后台任务 ' + running.length + ' 个运行中，最近文件增长 ' + best + ' 秒前');
-    if (noEvidence) evidence.push('另有 ' + noEvidence + ' 个任务无进展数据（不计入判定）');
-    if (best <= 120) return { key: 'ok', evidence };
-    return { key: 'suspect', evidence: [...evidence, '超过 2 分钟没有文件增长'] };
-  }
-  if (failed.length) {
-    evidence.push('后台任务异常 ' + failed.length + ' 个');
-    return { key: 'failed', evidence };
-  }
-  if (d.runState === 'idle') return { key: 'ok', evidence: ['本轮已结束'] };
-
-  const logAge = d.lastEventAt ? Math.round((now - d.lastEventAt) / 1000) : null;
-  if (logAge !== null) evidence.push('最近事件 ' + logAge + ' 秒前');
-  if (d.actionStartedAt) evidence.push('当前动作已持续 ' + Math.round((now - d.actionStartedAt) / 1000) + ' 秒');
-
-  if (d.runState === 'thinking' || d.runState === 'post-tool') {
-    if (logAge !== null && logAge > 300) return { key: 'suspect', evidence: [...evidence, '超过 5 分钟没有任何事件'] };
-    if (logAge !== null && logAge > 120) return { key: 'suspect', evidence: [...evidence, '超过 2 分钟没有事件'] };
-    return { key: 'ok', evidence };
-  }
-  if (d.runState === 'tool' && logAge !== null && logAge > 600) {
-    return { key: 'suspect', evidence: [...evidence, '工具执行超过 10 分钟且无新事件'] };
-  }
-  return { key: 'ok', evidence };
-}
-
-/** 进程栏里的那一句内心独白：只是语气，不参与状态判定，也不写进证据 */
-function speechFor(runState, actionName, ageSec, planDone, planTotal, hasError) {
-  const pick = (arr, seed) => arr[Math.abs(seed) % arr.length];
-  const seed = (ageSec || 0) + (actionName ? actionName.length * 7 : 0) + planDone * 13;
-
-  if (actionName === 'subagent' || actionName === 'subagent_fork') return '亿万鲸子，冲锋！';
-  if (hasError) return pick(['「这里报错，我看看」', '「先别慌，查一下」', '「这条不对，重来」'], seed);
-  if (runState === 'idle') return pick(['「收工」', '「这轮就这样」', '「先放着」'], seed);
-  if (runState === 'post-tool') return pick(['「结果拿到了」', '「嗯，跟我想的一样」', '「数据不错」'], seed);
-  if (runState === 'tool') {
-    if (actionName === 'pwsh' || actionName === 'bash') return pick(['「跑一下」', '「先看看它怎么说」', '「试一次」'], seed);
-    if (actionName === 'read' || actionName === 'grep' || actionName === 'glob') return pick(['「翻一下」', '「找找看」'], seed);
-    if (actionName === 'write' || actionName === 'edit') return pick(['「改这里」', '「补上」'], seed);
-    if (actionName === 'web_search' || actionName === 'web_fetch') return pick(['「查一下」', '「看看别人怎么做的」'], seed);
-    return pick(['「动手」', '「来吧」'], seed);
-  }
-  if (planTotal && planDone >= planTotal) return pick(['「都做完了，收个尾」'], seed);
-  if (ageSec !== null && ageSec > 180) return pick(['「这块有点难」', '「慢慢来」'], seed);
-  if (ageSec !== null && ageSec > 45) return pick(['「想清楚再动」', '「别急」'], seed);
-  return pick(['「先想一下」', '「让我看看」', '「嗯……」'], seed);
-}
-
-export { derive, judgeHealth, redact, argsSummary, commandWord, attachFileProgress, guessOutputPath };
+export { derive, judgeHealth, redact, argsSummary, commandWord, attachFileProgress, guessOutputPath, runOnce };
 
 const invokedDirectly =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -726,12 +661,14 @@ if (!invokedDirectly) {
     console.log('watcher already running, exiting');
     process.exit(0);
   }
-  process.on('exit', () => { try { fs.unlinkSync(LOCK); } catch { /* 忽略 */ } });
+  process.on('exit', () => { try { if(Number(fs.readFileSync(LOCK,'utf8'))===process.pid) fs.unlinkSync(LOCK); } catch {} });
+  process.on('SIGTERM',()=>process.exit(0));
+  process.on('SIGINT',()=>process.exit(0));
 
   runOnce();
   setInterval(() => {
     try { runOnce(); } catch { /* 单轮失败不影响进程 */ }
-    try { fs.writeFileSync(LOCK, String(process.pid), 'utf8'); } catch { /* 忽略 */ }
+
   }, CYCLE_MS);
   console.log('watcher v3 (activity monitor) started ->', OUT);
 }

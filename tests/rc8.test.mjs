@@ -1,0 +1,8 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {EventEmitter} from 'node:events';
+import {superviseWatcher} from '../index.js';
+function harness(){let time=0, seq=0;const queue=new Map(), children=[],logs=[];const dispose=superviseWatcher({launch(){const c=new EventEmitter();c.pid=++seq;c.kill=()=>{c.killed=true;c.emit('close',0,null)};children.push(c);return c},log:m=>logs.push(m),schedule:(fn,ms)=>{const id={};queue.set(id,{fn,ms});return id},cancel:id=>queue.delete(id),now:()=>time,backoff:[2,5,10],stableMs:60});return {children,queue,logs,dispose,advance(ms){time+=ms},step(){const [id,e]=queue.entries().next().value;queue.delete(id);time+=e.ms;e.fn()}}}
+test('RC8: zero exit lock conflict retries; new watcher can start after old releases',()=>{const h=harness();h.children[0].emit('close',0,null);assert.equal(h.queue.size,1);h.step();assert.equal(h.children.length,2);h.dispose();assert.equal(h.children[1].killed,true);assert.equal(h.queue.size,0)});
+test('RC8: bounded contention retries; no killing other PID; budget resets after stable service',()=>{const h=harness();for(let i=0;i<3;i++){h.children.at(-1).emit('close',0,null);h.step()}h.children.at(-1).emit('close',0,null);assert.equal(h.queue.size,0);assert.match(h.logs.at(-1),/exhausted/);h.dispose();const j=harness();j.children[0].emit('close',1,null);j.step();j.advance(65);j.children.at(-1).emit('close',1,null);assert.equal(j.queue.values().next().value.ms,2);j.dispose()});
+test('RC8: dispose cancels pending retry and clean exit does not start another watcher',()=>{const h=harness();h.children[0].emit('close',0,null);h.dispose();assert.equal(h.queue.size,0);assert.equal(h.children.length,1);const j=harness();j.dispose();assert.equal(j.queue.size,0)});

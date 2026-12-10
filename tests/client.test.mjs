@@ -45,7 +45,7 @@ test('客户端模块：能注册到插槽且不抛错', async () => {
     throw new Error('unexpected require: ' + name);
   });
 
-  assert.deepEqual(mod.inject, ['slots']);
+  assert.deepEqual(mod.inject, ['slots', 'jobs']);
 
   const registrations = [];
   const ctx = {
@@ -72,4 +72,24 @@ test('客户端模块：浅色回退不依赖宿主变量', async () => {
   const fakeReact = { createElement: () => null, useState: (v) => [v, () => {}], useEffect: () => {}, useRef: (v) => ({ current: v }) };
   const mod = saved.def.factory(() => fakeReact);
   assert.ok(mod, '即使宿主没有主题变量也要能加载');
+});
+
+test('RC5: compact panel has no attribution or duplicate health block; operational sections remain', async () => {
+  const saved = installStubs();
+  await import(file + '?footer=' + Date.now());
+  const fakeReact = {
+    createElement: (type, props, ...children) => ({type, props, children}),
+    useState: (v) => [v === false && ++boolCount === 3 ? true : typeof v === 'function' ? v() : v, () => {}],
+    useEffect: () => {}, useRef: v => ({current:v}), useMemo: fn => fn(),
+  };
+  let boolCount = 0;
+  let component;
+  saved.def.factory(() => fakeReact).apply({slots:{inject:(_,fn)=>fn(),register:(_,comp)=>{component=comp;}}});
+  const tree=component({sessionId:'test'});
+  const json=JSON.stringify(tree);
+  for(const text of ['进程','计划','异常','关闭','v'+JSON.parse((await import('node:fs')).readFileSync(new URL('../package.json',import.meta.url),'utf8')).version]) assert.ok(json.includes(text),text);
+  for(const text of ['by Elysia-JJ','github.com/Elysia-JJ','GitHub','MIT','运行 / 健康','趣味台词 ·']) assert.ok(!json.includes(text),text);
+  const fs=await import('node:fs');
+  assert.match(fs.readFileSync(new URL('../LICENSE',import.meta.url),'utf8'),/Copyright \(c\) 2026 Elysia-JJ/);
+  assert.match(fs.readFileSync(new URL('../README.md',import.meta.url),'utf8'),/Elysia-JJ/);
 });

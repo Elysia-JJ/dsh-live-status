@@ -14,10 +14,10 @@ function job(id, label) {
 
 test('T13 输出路径解析：只认写明路径的写法', () => {
   assert.equal(guessOutputPath('curl -o C:\\a\\b.bin http://x'), 'C:\\a\\b.bin');
-  assert.equal(guessOutputPath('curl --output "C:\\a b\\c.bin" http://x'), 'C:\\a b\\c.bin'.split(' ')[0]);
+  assert.equal(guessOutputPath('curl --output "C:\\a b\\c.bin" http://x'), 'C:\\a b\\c.bin');
   assert.equal(guessOutputPath('aria2c -o out.iso http://x'), 'out.iso');
   assert.equal(guessOutputPath('Invoke-WebRequest -Uri http://x -OutFile C:\\x\\y.zip'), 'C:\\x\\y.zip');
-  assert.equal(guessOutputPath('curl -o "$out" http://x'), '$out', '变量路径解析出来也不存在，不会被跟踪');
+  assert.equal(guessOutputPath('curl -o "$out" http://x'), '', '变量路径不进行猜测');
   assert.equal(guessOutputPath('echo hi > C:\\x\\log.txt'), 'C:\\x\\log.txt');
 });
 
@@ -32,20 +32,20 @@ test('T13 预分配文件：起始非空时不得把 size 当"已下载"', () =>
   assert.ok(jobs[0].file.observedOnly > 0);
 });
 
-test('T13b 从 0 开始增长的文件才算"已下载"，且速度为正', async () => {
+test('T13b 从 0 开始增长也只能报告逻辑长度变化', async () => {
   const f2 = path.join(tmp, 'fresh.bin');
   fs.writeFileSync(f2, '');
   const jobs = [job('j-fresh', 'curl -o ' + f2 + ' http://x/y.bin')];
 
   attachFileProgress(jobs, Date.now());
-  assert.equal(jobs[0].file.precise, true, '起始为空 → precise=true');
+  assert.equal(jobs[0].file.precise, false, '空文件也不能证明真实下载');
   assert.equal(jobs[0].file.sizeBytes, 0);
 
   fs.appendFileSync(f2, Buffer.alloc(512 * 1024));
   await new Promise((r) => setTimeout(r, 1100));
   attachFileProgress(jobs, Date.now());
 
-  assert.equal(jobs[0].file.precise, true);
+  assert.equal(jobs[0].file.precise, false);
   assert.ok(jobs[0].file.sizeBytes >= 512 * 1024);
   assert.ok(jobs[0].file.speedBps > 0, '有增长时应算出速度');
 });
