@@ -19,6 +19,10 @@ export function dataDir() {
 }
 
 const OUT = path.join(dataDir(), 'sessions');
+
+const PLUGIN_VERSION = (() => {
+  try { return JSON.parse(fs.readFileSync(path.join(HERE, 'package.json'), 'utf8')).version; } catch { return 'unknown'; }
+})();
 const LOG = path.join(dataDir(), 'host.log');
 
 function diag(msg) {
@@ -78,7 +82,7 @@ function readJson(file) {
  * 2) 采集器生命周期托管：随 DSH 启动、退出时回收；异常退出按退避重启（最多 5 次）
  */
 export function apply(ctx) {
-  diag('apply() 进入；plugin=1.2.0-rc.12；node=' + process.version);
+  diag('apply() 进入；plugin=' + PLUGIN_VERSION + '；node=' + process.version);
 
   // —— HTTP 路由 ——
   try {

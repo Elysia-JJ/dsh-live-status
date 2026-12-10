@@ -1,0 +1,4 @@
+﻿*.log
+tests/
+*.tgz
+*.zip

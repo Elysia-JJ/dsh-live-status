@@ -83,19 +83,19 @@ A lightweight live status panel for DeepSeek Harness. See what your agent is doi
 
 统一采用可爱、幽默、少量抽象的鲸鱼风格，无性格选择器、无额外模型调用、无新增设置界面。以当前活动、已确认的源文件名、待办数量、任务状态、宿主已解析下载进度及配对工具结果为依据；相同动作采用稳定的台词模板，不按秒随机切换。
 
-独白是基于可观测事件的拟人描述，**并非模型内部思考**，不参与健康判定。文件名仅取明确 `read/write/edit` 参数中的受限 basename；不把原始命令、搜索词、输出、URL 或错误内容塞进独白。子代理调用固定保留「亿万鲸子，冲锋！」。
+独白是基于可观测事件的拟人描述，**并非模型内部思考**，不参与健康判定。文件名仅取明确 `read/write/edit` 参数中的受限 basename；不把原始命令、搜索词、输出、URL 或错误内容塞进独白。子代理派遣时保留原有固定趣味台词。
 
 ## 安装 / Installation
 
 从 [Releases](https://github.com/Elysia-JJ/dsh-live-status/releases) 下载与所需版本匹配的 `.tgz` 插件安装包，在该文件所在目录执行：
 
 ```sh
-dsh plugin --profile desktop add ./dsh-live-status-1.2.0-rc.12.tgz
+dsh plugin --profile desktop add ./dsh-live-status-1.2.0.tgz
 ```
 
-以上是当前已验收下载功能的 RC12 候选版示例。正式版发布后请使用正式附件名及对应命令。使用其他 profile 时替换 `desktop`。
+使用其他 profile 时替换 `desktop`。
 
-升级前备份旧插件，确保没有重要任务运行；安装后**完整退出并重启 DSH**（不是仅重挂载或刷新窗口），仅重挂载可能继续使用旧模块。通过 `host.log` 核对加载版本（应出现 `plugin=1.2.0-…`）。
+升级前备份旧插件，确保没有重要任务运行；安装后**完整退出并重启 DSH**（不是仅重挂载或刷新窗口），仅重挂载可能继续使用旧模块。通过 `host.log` 核对加载版本（应出现 `plugin=1.2.0`）。
 
 For other profiles, replace `desktop`. Fully quit and restart DSH after upgrading; remounting alone may leave cached modules loaded.
 
@@ -133,7 +133,7 @@ For other profiles, replace `desktop`. Fully quit and restart DSH after upgradin
 
 ## 兼容性与限制 / Compatibility and limitations
 
-- **已实机验证**：Windows 11 · DSH 0.2.2-rc.5 · desktop。RC12 已通过 curl 限速下载专项实机验证，包括 HTTP 服务与下载并行、严格任务身份校验，以及实时变化的百分比、大小、速度和 ETA。
+- **已实机验证**：Windows 11 · DSH 0.2.2-rc.5 · desktop。v1.2.0（代码与已验收的 RC12 一致）已通过 curl 限速下载专项实机验证，包括 HTTP 服务与下载并行、严格任务身份校验，以及实时变化的百分比、大小、速度和 ETA。
 - **仍需综合验收**：多个下载并行的折叠交互、原生宿主订阅释放、下载完成后的收起行为、浅色主题/窄屏实机与长期性能。aria2 解析支持不等同于已在真实宿主验证。
 - 仅支持能读取且格式可识别的下载输出，**不承诺所有下载器或所有 DSH 版本均可显示百分比**。文件长度不是下载进度；续传或多文件时下载器报告可能不代表整文件比例。
 - 「输出中」依赖宿主 partial blocks，仅表示观测到文本块，不保证实时逐字输出。
@@ -166,4 +166,3 @@ For other profiles, replace `desktop`. Fully quit and restart DSH after upgradin
 
 > 如果你是拿这个项目改的，改得再像另一个东西都行，但请保留 `LICENSE` 里的版权与许可声明 —— 这是 MIT 唯一的硬性要求。
 
-亿万鲸子，冲锋！🐋

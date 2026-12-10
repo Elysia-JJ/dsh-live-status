@@ -727,7 +727,7 @@ function observedProgress(sample,target,now=Date.now()) {
         {
           ref: chipRef,
           onClick: toggleOpen,
-          title: 'v1.2.0-rc.12 · ' + ((data && data.doing && data.doing.title) || '本会话暂无记录'),
+          title: 'v1.2.0 · ' + ((data && data.doing && data.doing.title) || '本会话暂无记录'),
           style: {
             display: 'inline-flex',
             alignItems: 'center',

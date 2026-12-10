@@ -70,10 +70,10 @@ test('RC3 real collector loop: unchanged zstd log expires error, >320 frames ret
  const now=Date.now();const es=[evt('turn/start',{turn:1},now-130000),evt('job/registered',{jobId:'long',label:'silent job'},now-129000),evt('tool/call',{turn:1,callId:'e',name:'pwsh'},now-119000),evt('tool/result',{turn:1,message:{toolCallId:'e',isError:true,content:[{text:'boom'}]}},now-118000)];
  for(let i=0;i<340;i++)es.push(evt('step/start',{turn:1,step:i},now-1000));
  fs.writeFileSync(path.join(root,'session.v4.jsonl.zstd'),Buffer.concat(es.map(e=>zlib.zstdCompressSync(Buffer.from(JSON.stringify(e)+'\n')))));
- const env={...process.env,HOME:home,XDG_DATA_HOME:xdg};const watcher=path.resolve('watcher.mjs');const child=spawn(process.execPath,[watcher],{env,stdio:'ignore'});const out=path.join(xdg,'dsh-live-status','sessions',sid+'.json');
+ const env={...process.env,HOME:home,USERPROFILE:home,LOCALAPPDATA:xdg,XDG_DATA_HOME:xdg};const watcher=path.resolve('watcher.mjs');const child=spawn(process.execPath,[watcher],{env,stdio:'ignore'});const out=path.join(xdg,'dsh-live-status','sessions',sid+'.json');
  try{for(let i=0;i<30&&!fs.existsSync(out);i++)await sleep(100);const first=JSON.parse(fs.readFileSync(out));assert.equal(first.errors.length,1);assert.equal(first.jobs[0].jobId,'long');assert.equal(first.turnStartedAt,now-130000);
  const other=spawnSync(process.execPath,[watcher],{env,timeout:2000,encoding:'utf8'});assert.equal(other.status,0);assert.match(other.stdout,/already running/);
  await sleep(3500);const second=JSON.parse(fs.readFileSync(out));assert.equal(second.errors.length,0);assert.ok(second.collectorAt>first.collectorAt);assert.equal(second.jobs[0].jobId,'long');
- }finally{child.kill();await new Promise(r=>child.once('close',r));}
+ }finally{const closed=new Promise(r=>child.once('close',r));child.kill();await closed;}
 });
 test.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
