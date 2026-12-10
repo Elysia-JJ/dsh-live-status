@@ -49,6 +49,14 @@ window.__ModuleLoader__.load({
       return Math.floor(sec / 3600) + ' 时 ' + Math.floor((sec % 3600) / 60) + ' 分';
     }
 
+    function fmtBytes(n) {
+      if (!n || n < 0) return '0 B';
+      if (n < 1024) return n + ' B';
+      if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+      if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+      return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+    }
+
     function useSessionData(sid) {
       const [data, setData] = React.useState(null);
       const [missing, setMissing] = React.useState(false);
@@ -130,14 +138,19 @@ window.__ModuleLoader__.load({
       const runningJobs = jobRows.filter((j) => j.status === 'running');
       const erroredJobs = jobRows.filter((j) => j.status === 'failed');
       if (runningJobs.length) {
-        const newest = runningJobs.map((j) => j.outputAge).filter((x) => x !== null);
-        if (newest.length) {
-          const best = Math.min(...newest);
-          push('后台任务 ' + runningJobs.length + ' 个运行中，最近输出 ' + fmtAge(best) + '前');
-          if (best <= 120) return { key: 'ok', evidence };
-        } else {
-          return { key: 'unknown', evidence: [...evidence, '后台任务在跑但拿不到输出时间'] };
+        // 活动证据：宿主输出字节增长 或 输出文件大小增长，取最近的
+        const ages = [];
+        for (const j of runningJobs) {
+          if (j.outputAge !== null && j.outputAge !== undefined) ages.push(j.outputAge);
+          if (j.file && j.file.lastGrowthAt) ages.push(Math.max(0, Math.round((Date.now() - j.file.lastGrowthAt) / 1000)));
         }
+        if (ages.length) {
+          const best = Math.min(...ages);
+          push('后台任务 ' + runningJobs.length + ' 个运行中，最近进展 ' + fmtAge(best) + '前');
+          if (best <= 120) return { key: 'ok', evidence };
+          return { key: 'suspect', evidence: [...evidence, '后台任务在跑但超过 2 分钟没有任何输出或文件增长'] };
+        }
+        return { key: 'unknown', evidence: [...evidence, '后台任务在跑，但拿不到输出/文件增长证据'] };
       }
       if (erroredJobs.length) {
         push('后台任务失败 ' + erroredJobs.length + ' 个');
@@ -223,6 +236,32 @@ window.__ModuleLoader__.load({
         }
       } catch { rawJobs = []; }
       const jobRows = useJobActivity(rawJobs);
+      // 采集器提供的文件级进度（宿主 JobView 没有的字段），按 jobId 合并
+      const collectorJobs = (data && data.jobs) || [];
+      for (const row of jobRows) {
+        const extra = collectorJobs.find((c) => c.jobId === row.id);
+        if (extra) {
+          if (extra.file) row.file = extra.file;
+          if (!row.detail && extra.detail) row.detail = extra.detail;
+        }
+      }
+      // 宿主 JobView 不可用时，退回采集器自己的任务列表
+      if (!jobRows.length) {
+        for (const c of collectorJobs) {
+          jobRows.push({
+            id: c.jobId,
+            label: c.label,
+            kind: 'job',
+            status: c.status,
+            startedAt: c.startedAt,
+            detail: c.detail,
+            progress: '',
+            outputTotal: 0,
+            outputAge: null,
+            file: c.file,
+          });
+        }
+      }
 
       // 正在流式输出正文
       let outputting = false;
@@ -361,6 +400,15 @@ window.__ModuleLoader__.load({
                     (running ? '运行 ' + fmtAge(started) : j.status === 'completed' ? '完成' : j.status === 'killed' ? '已停止' : '失败')),
                 ),
                 j.progress ? h('div', { style: { color: C.muted, fontSize: 10, paddingLeft: 12 } }, j.progress) : null,
+                j.file
+                  ? h(
+                      'div',
+                      { style: { color: C.muted, fontSize: 10, paddingLeft: 12 } },
+                      '已下载 ' + fmtBytes(j.file.sizeBytes) +
+                        (j.file.speedBps ? ' · ' + fmtBytes(j.file.speedBps) + '/s' : '') +
+                        (j.file.lastGrowthAt ? ' · 增长 ' + fmtAge(nowSec(j.file.lastGrowthAt)) + '前' : ''),
+                    )
+                  : null,
                 expanded
                   ? h(
                       'div',

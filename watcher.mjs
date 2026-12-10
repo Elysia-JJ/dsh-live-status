@@ -174,6 +174,7 @@ function derive(sid, events, logUpdatedAt) {
   let actionName = '';
   const errs = [];
   const actions = [];
+  const jobs = new Map();
   const pending = new Map(); // callId -> { name, time }
 
   const sameTurn = (e) => {
@@ -254,17 +255,51 @@ function derive(sid, events, logUpdatedAt) {
           });
         }
         break;
-      case 'job/settled':
-        if (e.data?.error && sameTurn(e)) {
+      case 'job/settled': {
+        const d = e.data || {};
+        const rec = d.jobId ? jobs.get(d.jobId) : null;
+        if (rec) {
+          rec.finishedAt = d.finishedAt || e.time || 0;
+          rec.status = d.status || 'completed';
+          rec.detail = clip(redact(d.detail || ''), 40);
+          // DSH 对非零退出也记 completed，真正的结果只在 detail 里
+          const m = /exit code:\s*(-?\d+)/i.exec(d.detail || '');
+          rec.exitCode = m ? Number(m[1]) : null;
+          rec.ok =
+            rec.exitCode !== null
+              ? rec.exitCode === 0
+              : rec.status === 'completed'
+                ? true
+                : false;
+        }
+        if (d.error && sameTurn(e)) {
           errs.push({
             level: 'error',
             tool: '后台任务',
-            text: '任务失败：' + clip(redact(e.data.error), 100),
+            text: '任务失败：' + clip(redact(d.error), 100),
             time: hhmmss(e.time),
             at: e.time || 0,
           });
         }
         break;
+      }
+      case 'job/registered': {
+        const d = e.data || {};
+        if (d.jobId) {
+          jobs.set(d.jobId, {
+            jobId: d.jobId,
+            label: clip(redact(d.label || ''), 60),
+            rawLabel: redact(d.label || ''), // 仅供内部解析输出路径，不下发给客户端
+            startedAt: d.startedAt || e.time || 0,
+            finishedAt: 0,
+            status: 'running',
+            callId: d.toolCall?.callId || '',
+            owner: d.owner || sid,
+            detail: '',
+          });
+        }
+        break;
+      }
       default:
         break;
     }
@@ -320,6 +355,19 @@ function derive(sid, events, logUpdatedAt) {
     logUpdatedAt,
     collectorAt: nowMs,
     lastStep,
+    jobs: [...jobs.values()].slice(-6).map((j) => ({
+      jobId: j.jobId,
+      label: j.label,
+      rawLabel: j.rawLabel || j.label, // 内部解析用，落盘前删除
+      startedAt: j.startedAt,
+      finishedAt: j.finishedAt || 0,
+      status: j.finishedAt ? j.status : 'running',
+      detail: j.detail || '',
+      exitCode: j.exitCode === undefined ? null : j.exitCode,
+      ok: j.ok === undefined ? null : j.ok,
+      owner: j.owner,
+      callId: j.callId,
+    })),
     errors: recentErrors.map(({ at, ...rest }) => rest),
   };
 }
@@ -386,6 +434,55 @@ function commandWord(cmd) {
 const cache = new Map(); // file -> { mtimeMs, size, data }
 const lastSig = new Map();
 const lastBeatAt = new Map();
+const fileTrack = new Map(); // jobId -> { size, at, speed }
+
+/** 从后台任务命令里推断输出文件（只认明确写了路径的） */
+function guessOutputPath(label) {
+  if (!label) return '';
+  const patterns = [
+    /(?:^|\s)(?:-o|--output|--out)\s+["']?([^\s"']+)/i,
+    /-OutFile\s+["']?([^\s"']+)/i,
+    /(?:>|--dir-out)\s*["']?([^\s"'|>]+)/,
+  ];
+  for (const re of patterns) {
+    const m = label.match(re);
+    if (m) return m[1];
+  }
+  return '';
+}
+
+/** 给运行中的后台任务补上「输出文件增长」证据：只报已下载量与速度，不编百分比 */
+function attachFileProgress(jobList, now) {
+  for (const j of jobList) {
+    if (j.status !== 'running') continue;
+    const p = guessOutputPath(j.rawLabel || j.label);
+    if (!p) continue;
+    let st;
+    try { st = fs.statSync(p); } catch { continue; }
+    if (!st.isFile()) continue;
+
+    const prev = fileTrack.get(j.jobId);
+    let speed = 0;
+    let lastGrowthAt = prev && prev.lastGrowthAt ? prev.lastGrowthAt : now;
+    if (prev) {
+      const dt = Math.max(0.5, (now - prev.at) / 1000);
+      const delta = st.size - prev.size;
+      const inst = delta > 0 ? delta / dt : 0;
+      speed = prev.speed ? prev.speed * 0.6 + inst * 0.4 : inst;
+      // 只有文件真的变大才更新「最近增长时间」，否则它应该持续变老
+      if (delta > 0 || st.size > 0 && !prev.lastGrowthAt) lastGrowthAt = now;
+    }
+    fileTrack.set(j.jobId, { size: st.size, at: now, speed, lastGrowthAt });
+
+    j.file = {
+      name: p.split(/[\\/]/).pop(),
+      sizeBytes: st.size,
+      deltaBytes: prev ? Math.max(0, st.size - prev.size) : 0,
+      speedBps: Math.round(speed),
+      lastGrowthAt,
+    };
+  }
+}
 
 function atomicWrite(file, text) {
   const tmp = file + '.tmp';
@@ -444,14 +541,23 @@ function runOnce() {
       const running = data.runState !== 'idle';
       if (!running && now - st.mtimeMs > ACTIVE_MS) continue;
 
+      attachFileProgress(data.jobs || [], now);
+
       // 采集器自己的心跳：每次都刷新（客户端据此判断"采集器是否在线"）
       data.collectorAt = now;
       data.logUpdatedAt = st.mtimeMs;
 
-      const sig = JSON.stringify({ ...data, collectorAt: 0 });
+      // 落盘副本去掉 rawLabel（只用于内部解析输出路径），缓存里要保留供下轮使用
+      const outData = {
+        ...data,
+        jobs: (data.jobs || []).map(({ rawLabel, ...rest }) => rest),
+      };
+      outData.health = judgeHealth(outData, now);
+
+      const sig = JSON.stringify({ ...outData, collectorAt: 0 });
       const beatDue = now - (lastBeatAt.get(file) || 0) > 25000;
       if (lastSig.get(file) !== sig || beatDue) {
-        atomicWrite(path.join(OUT, sid + '.json'), JSON.stringify(data, null, 2));
+        atomicWrite(path.join(OUT, sid + '.json'), JSON.stringify(outData, null, 2));
         lastSig.set(file, sig);
         lastBeatAt.set(file, now);
         written++;
@@ -499,7 +605,60 @@ function acquireLock() {
   return true;
 }
 
-export { derive, redact, argsSummary, commandWord };
+/**
+ * 健康判定（纯函数，可单测）：只依据证据，无法判断就是 unknown。
+ * 运行态和健康态是两件正交的事。
+ */
+function judgeHealth(d, now = Date.now()) {
+  const evidence = [];
+  if (!d) return { key: 'unknown', evidence: ['没有状态数据'] };
+
+  const jobs = d.jobs || [];
+  const running = jobs.filter((j) => j.status === 'running');
+  const failed = jobs.filter(
+    (j) => j.status === 'failed' || j.status === 'killed' || j.ok === false,
+  );
+
+  if (running.length) {
+    // 只认「可观测的进展证据」：输出文件增长时间。
+    // 拿不到证据的任务不能算停滞，只能算未知（避免误伤长时间静默但正常的工作）。
+    const ages = [];
+    let noEvidence = 0;
+    for (const j of running) {
+      if (j.file && j.file.lastGrowthAt) ages.push(Math.round((now - j.file.lastGrowthAt) / 1000));
+      else noEvidence++;
+    }
+    if (!ages.length) {
+      return { key: 'unknown', evidence: ['后台任务 ' + running.length + ' 个运行中，但没有可观测的进展数据'] };
+    }
+    const best = Math.min(...ages);
+    evidence.push('后台任务 ' + running.length + ' 个运行中，最近文件增长 ' + best + ' 秒前');
+    if (noEvidence) evidence.push('另有 ' + noEvidence + ' 个任务无进展数据（不计入判定）');
+    if (best <= 120) return { key: 'ok', evidence };
+    return { key: 'suspect', evidence: [...evidence, '超过 2 分钟没有文件增长'] };
+  }
+  if (failed.length) {
+    evidence.push('后台任务异常 ' + failed.length + ' 个');
+    return { key: 'failed', evidence };
+  }
+  if (d.runState === 'idle') return { key: 'ok', evidence: ['本轮已结束'] };
+
+  const logAge = d.lastEventAt ? Math.round((now - d.lastEventAt) / 1000) : null;
+  if (logAge !== null) evidence.push('最近事件 ' + logAge + ' 秒前');
+  if (d.actionStartedAt) evidence.push('当前动作已持续 ' + Math.round((now - d.actionStartedAt) / 1000) + ' 秒');
+
+  if (d.runState === 'thinking' || d.runState === 'post-tool') {
+    if (logAge !== null && logAge > 300) return { key: 'suspect', evidence: [...evidence, '超过 5 分钟没有任何事件'] };
+    if (logAge !== null && logAge > 120) return { key: 'suspect', evidence: [...evidence, '超过 2 分钟没有事件'] };
+    return { key: 'ok', evidence };
+  }
+  if (d.runState === 'tool' && logAge !== null && logAge > 600) {
+    return { key: 'suspect', evidence: [...evidence, '工具执行超过 10 分钟且无新事件'] };
+  }
+  return { key: 'ok', evidence };
+}
+
+export { derive, judgeHealth, redact, argsSummary, commandWord };
 
 const invokedDirectly =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

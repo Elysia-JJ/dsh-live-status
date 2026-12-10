@@ -1,6 +1,6 @@
-import test from 'node:test';
+﻿import test from 'node:test';
 import assert from 'node:assert/strict';
-import { derive, redact, argsSummary } from '../watcher.mjs';
+import { derive, redact, argsSummary, judgeHealth } from '../watcher.mjs';
 
 const HEAD = { type: 'session', version: 4, id: 's1', createdAt: 0, cwd: 'C:\\x' };
 const t0 = Date.now() - 60000;
@@ -100,9 +100,62 @@ test('参数摘要：命令只留动作词，路径只留末两段', () => {
   assert.ok(s.includes('…/'), s);
 });
 
+test('T07 退出码：DSH 对非零退出也记 completed，必须解析 detail 才能区分', () => {
+  const now = Date.now();
+  const mk = (detail) => {
+    const d = derive(
+      's1',
+      [
+        HEAD,
+        { type: 'turn/start', seq: 1, time: now - 5000, data: { turn: 1 } },
+        {
+          type: 'job/registered',
+          seq: 2,
+          time: now - 4000,
+          data: { jobId: 'j1', owner: 's1', kind: 'pwsh', label: 'cmd /c exit 7', startedAt: now - 4000, toolCall: { callId: 'c1' } },
+        },
+        {
+          type: 'job/settled',
+          seq: 3,
+          time: now - 1000,
+          data: { jobId: 'j1', status: 'completed', detail, finishedAt: now - 1000 },
+        },
+      ],
+      now,
+    );
+    return d.jobs[0];
+  };
+
+  const ok = mk('exit code: 0');
+  assert.equal(ok.ok, true);
+  assert.equal(ok.exitCode, 0);
+
+  const bad = mk('exit code: 7');
+  assert.equal(bad.ok, false, '非零退出必须判为失败');
+  assert.equal(bad.exitCode, 7);
+  assert.equal(bad.status, 'completed', 'status 仍是 completed，这正是不能只看 status 的原因');
+});
+
+test('T07b 失败的后台任务会让健康态判为 failed', () => {
+  const now = Date.now();
+  const d = derive(
+    's1',
+    [
+      HEAD,
+      { type: 'turn/start', seq: 1, time: now - 5000, data: { turn: 1 } },
+      { type: 'job/registered', seq: 2, time: now - 4000, data: { jobId: 'j1', owner: 's1', kind: 'pwsh', label: 'x', startedAt: now - 4000 } },
+      { type: 'job/settled', seq: 3, time: now - 1000, data: { jobId: 'j1', status: 'completed', detail: 'exit code: 2', finishedAt: now - 1000 } },
+      { type: 'turn/end', seq: 4, time: now - 500, data: { turn: 1 } },
+    ],
+    now,
+  );
+  assert.equal(judgeHealth(d, now).key, 'failed');
+});
+
 test('缺字段容错：空事件序列返回 null，不抛错', () => {
   assert.equal(derive('s1', [], 0), null);
   const d = derive('s1', [{ type: 'turn/start', seq: 1, time: Date.now(), data: {} }], Date.now());
   assert.ok(d);
   assert.equal(d.runState, 'thinking');
 });
+

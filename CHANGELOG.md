@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.2.0-rc.1「活性监测版」
+- **运行态与健康态分离**：健康分 `活动正常 / 正常等待 / 疑似停滞 / 执行失败 / 状态未知`，每条结论带证据与观测时间（点徽章展开）
+- **后台任务采集**：解析 `job/registered`、`job/settled`，展示任务 ID、状态、启动时间、退出码、详情
+- **真实进度**：对命令行里写明输出路径的任务跟踪文件大小与平滑速度；**拿不到总大小就不显示百分比**
+- **退出码判定**：DSH 对非零退出仍记 `completed`，改为解析 `detail: exit code: N` 才能区分成功/失败
+- **三路独立时间戳**：采集器心跳 `collectorAt` / 日志更新 `logUpdatedAt` / 最后事件 `lastEventAt`；采集器停止心跳超过 120 秒即判 `unknown`
+- **计时不重置**：会话与动作时长全部由绝对起始时间计算，刷新、切会话、重开面板都不重算
+- **采集器托管**：宿主负责生命周期，异常退出按 2/5/10/20/40 秒退避重启，最多 5 次；`code=0`（已有实例）不重启
+- **可靠落盘**：先写 `.tmp` 再 `rename`，客户端读不到半截 JSON；缓存上限 200 个会话，按最久未访问淘汰
+- **敏感信息脱敏**：命令与报错里的 Authorization / Bearer / token / api key / URL query 均替换为 `<redacted>`
+- **移除拟人独白**：避免用情绪化文案干扰状态判断
+- 新增 11 个单元测试（`node --test tests/derive.test.mjs`）与 `ACCEPTANCE.md`、`PERFORMANCE.md`
+
 ## 1.1.5
 - 面板底部加出处：`实况 · by Elysia-JJ · GitHub · MIT`，可点击跳仓库
 - LICENSE 明确写作「Elysia-JJ and contributors」，并附原始仓库地址
