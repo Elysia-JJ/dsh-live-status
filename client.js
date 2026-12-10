@@ -23,15 +23,31 @@ window.__ModuleLoader__.load({
       unknown: { word: '状态未知', color: 'var(--dsh-muted, #8b95a5)' },
     };
 
+    // 主题：优先用宿主 CSS 变量；宿主没提供时按系统深浅色偏好给一套回退
+    function hostProvidesTheme() {
+      try {
+        return !!getComputedStyle(document.body).getPropertyValue('--dsh-surface').trim();
+      } catch { return false; }
+    }
+
+    function prefersLight() {
+      try {
+        return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches);
+      } catch { return false; }
+    }
+
+    const LIGHT = !hostProvidesTheme() && prefersLight();
+
     const C = {
-      green: 'var(--dsh-success, #22c55e)',
-      amber: 'var(--dsh-warning, #f59e0b)',
-      red: 'var(--dsh-danger, #ef4444)',
-      blue: 'var(--dsh-accent, #3b82f6)',
-      muted: 'var(--dsh-muted, #8b95a5)',
-      border: 'var(--dsh-border, rgba(127,127,127,0.28))',
-      panel: 'var(--dsh-surface, rgba(24,26,32,0.97))',
-      text: 'var(--dsh-text, #e8ecf3)',
+      green: 'var(--dsh-success, ' + (LIGHT ? '#16a34a' : '#22c55e') + ')',
+      amber: 'var(--dsh-warning, ' + (LIGHT ? '#d97706' : '#f59e0b') + ')',
+      red: 'var(--dsh-danger, ' + (LIGHT ? '#dc2626' : '#ef4444') + ')',
+      blue: 'var(--dsh-accent, ' + (LIGHT ? '#2563eb' : '#3b82f6') + ')',
+      muted: 'var(--dsh-muted, ' + (LIGHT ? '#5b6673' : '#8b95a5') + ')',
+      border: 'var(--dsh-border, ' + (LIGHT ? 'rgba(0,0,0,0.14)' : 'rgba(127,127,127,0.28)') + ')',
+      panel: 'var(--dsh-surface, ' + (LIGHT ? 'rgba(255,255,255,0.98)' : 'rgba(24,26,32,0.97)') + ')',
+      text: 'var(--dsh-text, ' + (LIGHT ? '#1f2933' : '#e8ecf3') + ')',
+      shadow: LIGHT ? '0 12px 32px rgba(15,23,42,0.18)' : '0 12px 32px rgba(0,0,0,0.35)',
     };
 
     function sessionIdOf(props) {
@@ -404,9 +420,12 @@ window.__ModuleLoader__.load({
                   ? h(
                       'div',
                       { style: { color: C.muted, fontSize: 10, paddingLeft: 12 } },
-                      '已下载 ' + fmtBytes(j.file.sizeBytes) +
-                        (j.file.speedBps ? ' · ' + fmtBytes(j.file.speedBps) + '/s' : '') +
-                        (j.file.lastGrowthAt ? ' · 增长 ' + fmtAge(nowSec(j.file.lastGrowthAt)) + '前' : ''),
+                      j.file.precise === false
+                        ? '已观测 ' + fmtBytes(j.file.sizeBytes) + '（起始非空，可能是预分配或续传，进度未知）' +
+                          (j.file.speedBps ? ' · 写入 ' + fmtBytes(j.file.speedBps) + '/s' : '')
+                        : '已下载 ' + fmtBytes(j.file.sizeBytes) +
+                          (j.file.speedBps ? ' · ' + fmtBytes(j.file.speedBps) + '/s' : '') +
+                          (j.file.lastGrowthAt ? ' · 增长 ' + fmtAge(nowSec(j.file.lastGrowthAt)) + '前' : ''),
                     )
                   : null,
                 expanded
@@ -442,7 +461,7 @@ window.__ModuleLoader__.load({
             color: C.text,
             border: '1px solid ' + C.border,
             borderRadius: 10,
-            boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
+            boxShadow: C.shadow,
             padding: '12px 14px 12px',
             fontSize: 12,
             lineHeight: 1.6,

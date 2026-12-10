@@ -338,6 +338,15 @@ function derive(sid, events, logUpdatedAt) {
 
   const recentErrors = errs.filter((e) => e.at && nowMs - e.at <= FRESH_MS).slice(-3);
 
+  // 运行中的任务永不驱逐，已结束的只保留最近 5 个（避免长任务被新任务挤掉）
+  const allJobs = [...jobs.values()];
+  const runningJobs = allJobs.filter((j) => !j.finishedAt);
+  const endedJobs = allJobs
+    .filter((j) => j.finishedAt)
+    .sort((a, b) => b.finishedAt - a.finishedAt)
+    .slice(0, 5);
+  const pickedJobs = [...runningJobs, ...endedJobs].slice(0, 12);
+
   return {
     sessionId: sid,
     title,
@@ -355,7 +364,7 @@ function derive(sid, events, logUpdatedAt) {
     logUpdatedAt,
     collectorAt: nowMs,
     lastStep,
-    jobs: [...jobs.values()].slice(-6).map((j) => ({
+    jobs: pickedJobs.map((j) => ({
       jobId: j.jobId,
       label: j.label,
       rawLabel: j.rawLabel || j.label, // 内部解析用，落盘前删除
@@ -474,9 +483,20 @@ function attachFileProgress(jobList, now) {
     }
     fileTrack.set(j.jobId, { size: st.size, at: now, speed, lastGrowthAt });
 
+    // 首次观测时文件就非空：可能是预分配 / 断点续传 / 别人的旧文件。
+    // 这种情况不能把 stat.size 当成"已下载量"，只能报"已观测到"。
+    const firstSize = prev ? prev.firstSize : st.size;
+    const fromEmpty = prev ? prev.fromEmpty : st.size === 0;
+    if (prev) prev.firstSize = firstSize;
+    else fileTrack.get(j.jobId).firstSize = firstSize;
+    fileTrack.get(j.jobId).fromEmpty = fromEmpty;
+
     j.file = {
       name: p.split(/[\\/]/).pop(),
       sizeBytes: st.size,
+      // 只有从 0 开始增长的文件，size 才等价于"已下载"
+      precise: fromEmpty,
+      observedOnly: fromEmpty ? 0 : firstSize,
       deltaBytes: prev ? Math.max(0, st.size - prev.size) : 0,
       speedBps: Math.round(speed),
       lastGrowthAt,
@@ -658,7 +678,7 @@ function judgeHealth(d, now = Date.now()) {
   return { key: 'ok', evidence };
 }
 
-export { derive, judgeHealth, redact, argsSummary, commandWord };
+export { derive, judgeHealth, redact, argsSummary, commandWord, attachFileProgress, guessOutputPath };
 
 const invokedDirectly =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
