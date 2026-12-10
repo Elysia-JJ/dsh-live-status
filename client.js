@@ -4,25 +4,34 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
 
-    // 数据来自宿主暴露的接口，客户端不需要知道任何磁盘路径
-    // GET /api/live-status?sid=<会话id>   或   ?sid=_summary
     const API = '/api/live-status';
 
-    function stateUrl(sid) {
-      return API + '?sid=' + encodeURIComponent(sid) + '&t=' + Date.now();
-    }
-
-    const T = { doing: '进程', plan: '计划', pulse: '心跳', faults: '异常' };
+    // 运行状态（Agent 在做什么）
+    const RUN_WORD = {
+      idle: '空闲',
+      thinking: '思考中',
+      'post-tool': '处理结果',
+      tool: '执行中',
+      waiting: '等你',
+    };
+    // 健康状态（有没有实际进展）——与运行状态正交
+    const HEALTH = {
+      ok: { word: '活动正常', color: 'var(--dsh-success, #22c55e)' },
+      waiting: { word: '正常等待', color: 'var(--dsh-warning, #f59e0b)' },
+      suspect: { word: '疑似停滞', color: 'var(--dsh-warning, #f59e0b)' },
+      failed: { word: '执行失败', color: 'var(--dsh-danger, #ef4444)' },
+      unknown: { word: '状态未知', color: 'var(--dsh-muted, #8b95a5)' },
+    };
 
     const C = {
-      green: '#22c55e',
-      amber: '#f59e0b',
-      red: '#ef4444',
-      blue: '#3b82f6',
-      muted: 'rgba(127,127,127,0.9)',
-      panel: 'rgba(24,26,32,0.97)',
-      border: 'rgba(127,127,127,0.28)',
-      text: '#e8ecf3',
+      green: 'var(--dsh-success, #22c55e)',
+      amber: 'var(--dsh-warning, #f59e0b)',
+      red: 'var(--dsh-danger, #ef4444)',
+      blue: 'var(--dsh-accent, #3b82f6)',
+      muted: 'var(--dsh-muted, #8b95a5)',
+      border: 'var(--dsh-border, rgba(127,127,127,0.28))',
+      panel: 'var(--dsh-surface, rgba(24,26,32,0.97))',
+      text: 'var(--dsh-text, #e8ecf3)',
     };
 
     function sessionIdOf(props) {
@@ -31,82 +40,130 @@ window.__ModuleLoader__.load({
       return typeof s === 'string' && s.length ? s : '';
     }
 
-    function ageSeconds(ts) {
-      if (!ts) return null;
-      const n = typeof ts === 'number' ? ts : Date.parse(ts);
-      if (!isFinite(n)) return null;
-      return Math.max(0, Math.round((Date.now() - n) / 1000));
+    const nowSec = (ms) => (ms ? Math.max(0, Math.round((Date.now() - ms) / 1000)) : null);
+
+    function fmtAge(sec) {
+      if (sec === null) return '—';
+      if (sec < 60) return sec + ' 秒';
+      if (sec < 3600) return Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
+      return Math.floor(sec / 3600) + ' 时 ' + Math.floor((sec % 3600) / 60) + ' 分';
     }
 
-    function statusOf(data, live) {
-      const errs = (data && data.errors) || [];
-      const act = (data && data.activity) || {};
-      const age = ageSeconds(act.ts);
-      // 实时钩子优先：它不受日志落盘延迟影响
-      if (live && live.on) {
-        if (live.waiting) return { color: C.amber, word: '等你', age };
-        if (live.running === false) return { color: C.muted, word: '空闲', age: null };
-        if (!(act.state === 'working' || act.state === 'editing')) {
-          return { color: C.green, word: '运行中', age };
-        }
-      }
-      // 采集器还在不在线：文件里的 updated 超过 2 分钟没刷新，说明这条数据是冻结的
-      const stale = !!(data && data.updated) && Date.now() - data.updated > 120000;
-      if (stale) return { color: C.muted, word: '已停更', age, stale: true };
-      if (errs.some((e) => e.level === 'error')) return { color: C.red, word: '有错', age };
-      if (act.state === 'waiting') return { color: C.amber, word: '等你', age };
-      if (act.state === 'idle') return { color: C.muted, word: '空闲', age: null };
-      if (act.state === 'thinking') return { color: C.blue, word: '思考', age: ageSeconds(act.thinkStart) };
-      if (act.state === 'editing') return { color: C.blue, word: '修改', age };
-      if (act.state === 'working') return { color: C.green, word: '工作', age };
-      if (age === null) return { color: C.muted, word: '无记录', age };
-      if (age > 180) return { color: C.red, word: '停摆', age };
-      if (age > 60) return { color: C.amber, word: '迟滞', age };
-      if (errs.length) return { color: C.amber, word: '告警', age };
-      return { color: C.green, word: '在跑', age };
-    }
-
-    function useSessionStatus(sid) {
+    function useSessionData(sid) {
       const [data, setData] = React.useState(null);
       const [missing, setMissing] = React.useState(false);
+      const [err, setErr] = React.useState(false);
       const [, tick] = React.useState(0);
 
       React.useEffect(() => {
-        // 换会话先清空，避免短暂显示上一个会话的数据
         setData(null);
         setMissing(false);
+        setErr(false);
         if (!sid) return undefined;
         let alive = true;
         const load = () => {
-          fetch(stateUrl(sid), { credentials: 'same-origin' })
+          fetch(API + '?sid=' + encodeURIComponent(sid) + '&t=' + Date.now(), { credentials: 'same-origin' })
             .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
             .then((t) => {
               if (!alive) return;
               try {
                 const parsed = JSON.parse(t);
-                if (parsed && parsed.missing) {
-                  setMissing(true);
-                  return;
-                }
+                if (parsed && parsed.missing) { setMissing(true); return; }
                 setData(parsed);
                 setMissing(false);
-              } catch (e) {
-                setMissing(true);
-              }
+                setErr(false);
+              } catch { setErr(true); }
             })
-            .catch(() => alive && setMissing(true));
+            .catch(() => { if (alive) setErr(true); });
         };
         load();
         const a = setInterval(load, 2000);
         const b = setInterval(() => tick((x) => x + 1), 1000);
-        return () => {
-          alive = false;
-          clearInterval(a);
-          clearInterval(b);
-        };
+        return () => { alive = false; clearInterval(a); clearInterval(b); };
       }, [sid]);
 
-      return { data, missing };
+      return { data, missing, err };
+    }
+
+    // 观察后台任务输出增量：用于“有没有实际进展”的证据，不臆造
+    function useJobActivity(jobs) {
+      const prev = React.useRef(new Map());
+      const [, tick] = React.useState(0);
+      React.useEffect(() => {
+        const t = setInterval(() => tick((x) => x + 1), 2000);
+        return () => clearInterval(t);
+      }, []);
+
+      const rows = [];
+      for (const j of jobs) {
+        const key = j.id;
+        const total = j.output && typeof j.output.total === 'number' ? j.output.total : 0;
+        const before = prev.current.get(key);
+        if (!before || before.total !== total) prev.current.set(key, { total, at: Date.now() });
+        const seen = prev.current.get(key);
+        rows.push({
+          ...j,
+          outputTotal: total,
+          lastGrowthAt: seen ? seen.at : null,
+          outputAge: seen ? nowSec(seen.at) : null,
+        });
+      }
+      return rows;
+    }
+
+    /** 健康判定：只用可观测证据，无法判断就是 unknown */
+    function judgeHealth(data, live, jobRows) {
+      const now = Date.now();
+      const evidence = [];
+      const push = (s) => evidence.push(s);
+
+      if (!data) return { key: 'unknown', evidence: ['没有状态数据（采集器未产出或会话无日志）'] };
+
+      const collectorAge = nowSec(data.collectorAt);
+      if (collectorAge !== null) {
+        push('采集器心跳 ' + fmtAge(collectorAge) + '前');
+        if (collectorAge > 120) return { key: 'unknown', evidence: [...evidence, '采集器超过 2 分钟未心跳'] };
+      } else {
+        return { key: 'unknown', evidence: ['缺少采集器时间戳'] };
+      }
+
+      const runningJobs = jobRows.filter((j) => j.status === 'running');
+      const erroredJobs = jobRows.filter((j) => j.status === 'failed');
+      if (runningJobs.length) {
+        const newest = runningJobs.map((j) => j.outputAge).filter((x) => x !== null);
+        if (newest.length) {
+          const best = Math.min(...newest);
+          push('后台任务 ' + runningJobs.length + ' 个运行中，最近输出 ' + fmtAge(best) + '前');
+          if (best <= 120) return { key: 'ok', evidence };
+        } else {
+          return { key: 'unknown', evidence: [...evidence, '后台任务在跑但拿不到输出时间'] };
+        }
+      }
+      if (erroredJobs.length) {
+        push('后台任务失败 ' + erroredJobs.length + ' 个');
+        return { key: 'failed', evidence };
+      }
+
+      if (live && live.waiting) return { key: 'waiting', evidence: [...evidence, '运行时提示正在等待用户交互'] };
+
+      const state = data.runState;
+      if (state === 'idle') return { key: 'ok', evidence: [...evidence, '本轮已结束'] };
+
+      const logAge = nowSec(data.lastEventAt) ?? nowSec(data.logUpdatedAt);
+      if (logAge !== null) push('最近事件 ' + fmtAge(logAge) + '前');
+
+      const actionAge = data.actionStartedAt ? nowSec(data.actionStartedAt) : null;
+      if (actionAge !== null) push('当前动作已持续 ' + fmtAge(actionAge));
+
+      if (state === 'thinking' || state === 'post-tool') {
+        if (logAge !== null && logAge > 300) return { key: 'suspect', evidence: [...evidence, '超过 5 分钟没有任何事件'] };
+        if (logAge !== null && logAge > 120) return { key: 'suspect', evidence: [...evidence, '超过 2 分钟没有事件，可能停滞'] };
+        return { key: 'ok', evidence };
+      }
+      if (state === 'tool' && logAge !== null && logAge > 600) {
+        return { key: 'suspect', evidence: [...evidence, '工具执行超过 10 分钟且无新事件'] };
+      }
+      return { key: 'ok', evidence };
     }
 
     function Row(props) {
@@ -135,7 +192,7 @@ window.__ModuleLoader__.load({
               gap: 6,
             },
           },
-          h('span', { style: { opacity: 0.55 } }, props.index),
+          props.index ? h('span', { style: { opacity: 0.55 } }, props.index) : null,
           h('span', null, props.title),
           props.suffix || null,
         ),
@@ -143,49 +200,31 @@ window.__ModuleLoader__.load({
       );
     }
 
-    const STATE_WORD = { thinking: '思考', working: '工作', editing: '修改', stalled: '迟滞', idle: '空闲', waiting: '等你' };
-
-    function useSummary() {
-      const [sum, setSum] = React.useState(null);
-      React.useEffect(() => {
-        let alive = true;
-        const load = () => {
-          fetch(stateUrl('_summary'), {
-            credentials: 'same-origin',
-          })
-            .then((r) => (r.ok ? r.text() : Promise.reject(new Error(String(r.status)))))
-            .then((t) => {
-              if (!alive) return;
-              try { setSum(JSON.parse(t)); } catch { /* 忽略 */ }
-            })
-            .catch(() => {});
-        };
-        load();
-        const a = setInterval(load, 3000);
-        return () => { alive = false; clearInterval(a); };
-      }, []);
-      return sum;
-    }
-
     function StatusChip(props) {
       const sid = sessionIdOf(props);
-      const { data, missing } = useSessionStatus(sid);
+      const { data, missing, err } = useSessionData(sid);
 
-      // 运行时内存里的实时状态（不受日志落盘延迟影响）；拿不到就退回日志判断
       let liveStatus = null;
       try {
         if (typeof props.useSessionStatus === 'function') {
           const map = props.useSessionStatus((m) => m);
           if (map && typeof map.get === 'function' && sid) liveStatus = map.get(sid) || null;
         }
-      } catch {
-        liveStatus = null;
-      }
+      } catch { liveStatus = null; }
       const liveOn = !!(liveStatus && typeof liveStatus.running === 'boolean');
-      const liveRunning = liveOn ? liveStatus.running : null;
-      const liveWaiting = liveOn ? !!liveStatus.pendingInteraction : null;
+      const live = liveOn ? { running: liveStatus.running, waiting: !!liveStatus.pendingInteraction } : null;
 
-      // 正在流式输出：聊天快照里的 partial 已经带正文（不是只有推理）
+      // 后台任务：宿主已提供 JobView（status/progress/detail/startedAt/output）
+      let rawJobs = [];
+      try {
+        if (typeof props.useJobs === 'function' && sid) {
+          const rows = props.useJobs((s) => (s && s.rows ? s.rows[sid] : null));
+          if (Array.isArray(rows)) rawJobs = rows;
+        }
+      } catch { rawJobs = []; }
+      const jobRows = useJobActivity(rawJobs);
+
+      // 正在流式输出正文
       let outputting = false;
       try {
         if (typeof props.useChat === 'function') {
@@ -193,129 +232,34 @@ window.__ModuleLoader__.load({
           const blocks = (partial && partial.blocks) || [];
           outputting = blocks.some((b) => b && b.type === 'text' && String(b.text || '').trim().length > 0);
         }
-      } catch {
-        outputting = false;
-      }
+      } catch { outputting = false; }
 
-      const sum = useSummary();
-      const others = ((sum && sum.sessions) || []).filter((s) => s.sid !== sid && s.state !== 'idle');
-      const openSession = (() => {
-        const p = props || {};
-        if (typeof p.open === 'function') return p.open;
-        if (p.actions && typeof p.actions.open === 'function') return p.actions.open;
-        return null;
-      })();
+      const health = judgeHealth(data, live, jobRows);
+      const healthDef = HEALTH[health.key];
+      const runState = data ? data.runState : 'idle';
+      const liveRunning = live ? live.running : runState !== 'idle';
+
       const [open, setOpen] = React.useState(false);
       const wrapRef = React.useRef(null);
-      const runStartRef = React.useRef(0);
-
-      // 真实持续时长：从实时状态变成「运行中」的那一刻开始算
-      React.useEffect(() => {
-        if (liveOn && liveRunning) {
-          if (!runStartRef.current) runStartRef.current = Date.now();
-        } else {
-          runStartRef.current = 0;
-        }
-      }, [liveOn, liveRunning]);
-
-      React.useEffect(() => {
-        if (!open) return undefined;
-        const onDbl = (e) => {
-          if (wrapRef.current && !wrapRef.current.contains(e.target)) setOpen(false);
-        };
-        const onKey = (e) => {
-          if (e.key === 'Escape') setOpen(false);
-        };
-        document.addEventListener('dblclick', onDbl, true);
-        document.addEventListener('keydown', onKey, true);
-        return () => {
-          document.removeEventListener('dblclick', onDbl, true);
-          document.removeEventListener('keydown', onKey, true);
-        };
-      }, [open]);
-      const st = statusOf(missing ? null : data, {
-        on: liveOn,
-        running: liveRunning,
-        waiting: liveWaiting,
-      });
-      const doing = (data && data.doing) || {};
-      const plan = (data && data.plan) || [];
-      const act = (data && data.activity) || {};
-      const errs = (data && data.errors) || [];
-      const acts = (data && data.actions) || [];
-      const voice = (data && data.voice) || null;
-      const verb = (data && data.verb) || '';
-      const liveSecs = runStartRef.current
-        ? Math.max(0, Math.round((Date.now() - runStartRef.current) / 1000))
-        : null;
-      const toolSecs = st.age === null ? 0 : st.age;
-      // 正在跑工具时，秒数算这个工具跑了多久；否则算这一轮跑了多久
-      const secs =
-        act.state === 'working' || act.state === 'editing'
-          ? toolSecs
-          : liveOn && liveRunning && liveSecs !== null
-            ? liveSecs
-            : toolSecs;
-
-      // 概览词：实时钩子优先，其次日志推断
-      const headWord = liveOn
-        ? liveWaiting
-          ? '等你'
-          : liveRunning
-            ? '进行中'
-            : '空闲'
-        : act.state === 'thinking' || act.state === 'working' || act.state === 'editing'
-          ? '进行中'
-          : st.stale
-            ? '已停更'
-            : st.word;
-      const headColor = liveOn ? (liveWaiting ? C.amber : liveRunning ? C.green : C.muted) : st.color;
-
-      // 标题只给状态词；「进行」右边给「状态 + 秒数 + 具体动作」，两处不重复
-      const waiting = headWord === '等你' || /等你|等确认/.test(verb);
-      const badState = !liveOn && (st.word === '迟滞' || st.word === '停摆' || st.word === '告警');
-
-      const suffixText = missing
-        ? '无记录'
-        : st.stale
-          ? '已停更'
-          : headWord === '空闲'
-            ? '空闲'
-            : waiting
-              ? '等你 ' + secs + ' 秒'
-              : badState
-                ? st.word + ' ' + secs + ' 秒'
-                : (act.state === 'working' || act.state === 'editing') && verb
-                  ? verb + '中 ' + secs + ' 秒'
-                  : liveOn && liveRunning && outputting
-                    ? '输出中 ' + secs + ' 秒'
-                    : act.state === 'thinking'
-                      ? '思考中 ' + secs + ' 秒'
-                      : '运行中 ' + secs + ' 秒';
-
-      const chipRef = React.useRef(null);
       const dragRef = React.useRef(null);
       const [pos, setPos] = React.useState({ left: 40, top: 60 });
+      const [showEvidence, setShowEvidence] = React.useState(false);
+      const [openJob, setOpenJob] = React.useState('');
 
       const clampPos = (left, top) => ({
-        left: Math.max(4, Math.min(left, window.innerWidth - 348)),
+        left: Math.max(4, Math.min(left, window.innerWidth - 360)),
         top: Math.max(4, Math.min(top, window.innerHeight - 80)),
       });
 
       const toggleOpen = () => {
-        if (open) {
-          setOpen(false);
-          return;
-        }
-        // 每次打开都回到默认位置（贴着圆片下方），不记忆上次拖动的位置
+        if (open) { setOpen(false); return; }
         if (chipRef.current) {
           const r = chipRef.current.getBoundingClientRect();
-          setPos(clampPos(r.right - 340, r.bottom + 6));
+          setPos(clampPos(r.right - 352, r.bottom + 6));
         }
         setOpen(true);
       };
 
-      // 拖动：只能在窗口内，松手后记住位置
       React.useEffect(() => {
         if (!open) return undefined;
         const move = (e) => {
@@ -327,9 +271,7 @@ window.__ModuleLoader__.load({
           d.y = e.clientY;
           setPos((p) => clampPos(p.left + dx, p.top + dy));
         };
-        const up = () => {
-          dragRef.current = null;
-        };
+        const up = () => { dragRef.current = null; };
         window.addEventListener('mousemove', move);
         window.addEventListener('mouseup', up);
         return () => {
@@ -338,12 +280,20 @@ window.__ModuleLoader__.load({
         };
       }, [open]);
 
+      const chipRef = React.useRef(null);
+
+      // 时长一律由绝对时间戳算，刷新/切会话不重置
+      const turnSec = data && data.turnStartedAt ? nowSec(data.turnStartedAt) : null;
+      const actionSec = data && data.actionStartedAt ? nowSec(data.actionStartedAt) : null;
+
+      const runWord = outputting && runState !== 'tool' && runState !== 'idle' ? '输出中' : RUN_WORD[runState] || '—';
+
       const chip = h(
         'button',
         {
           ref: chipRef,
           onClick: toggleOpen,
-          title: (doing.title || '本会话暂无记录') + (sid ? '  ·  ' + sid.slice(0, 18) : ''),
+          title: (data && data.doing && data.doing.title) || '本会话暂无记录',
           style: {
             display: 'inline-flex',
             alignItems: 'center',
@@ -362,22 +312,72 @@ window.__ModuleLoader__.load({
         },
         h('span', {
           style: {
-            width: 6,
-            height: 6,
-            borderRadius: '50%',
-            background: st.color,
-            boxShadow: '0 0 6px ' + st.color,
-            flex: '0 0 auto',
+            width: 6, height: 6, borderRadius: '50%',
+            background: healthDef.color, boxShadow: '0 0 6px ' + healthDef.color, flex: '0 0 auto',
           },
         }),
         h('span', { style: { fontWeight: 600 } }, '实况'),
-        h('span', { style: { color: C.muted } }, headWord),
-        st.age !== null ? h('span', { style: { color: C.muted } }, st.age + 's') : null,
-        errs.length ? h('span', { style: { color: C.amber } }, '!' + errs.length) : null,
-        others.length ? h('span', { style: { color: C.muted } }, '+' + others.length) : null,
+        h('span', { style: { color: C.muted } }, runWord),
+        liveRunning && turnSec !== null ? h('span', { style: { color: C.muted } }, turnSec + 's') : null,
+        data && data.errors && data.errors.length ? h('span', { style: { color: C.amber } }, '!' + data.errors.length) : null,
+        jobRows.filter((j) => j.status === 'running').length
+          ? h('span', { style: { color: C.blue } }, '⚙' + jobRows.filter((j) => j.status === 'running').length)
+          : null,
       );
 
       if (!open) return chip;
+
+      const evidenceList = h(
+        'div',
+        null,
+        health.evidence.map((e, i) => h('div', { key: i, style: { fontSize: 11, color: C.muted } }, '· ' + e)),
+      );
+
+      const jobSection = jobRows.length
+        ? h(
+            Block,
+            { index: '3', title: '后台任务', suffix: h('span', { style: { color: C.muted, marginLeft: 6 } }, jobRows.length + ' 个') },
+            jobRows.slice(0, 6).map((j, i) => {
+              const started = j.startedAt ? nowSec(j.startedAt) : null;
+              const running = j.status === 'running';
+              const expanded = openJob === j.id;
+              return h(
+                'div',
+                { key: j.id || i, style: { padding: '3px 0', borderTop: i ? '1px solid ' + C.border : 'none' } },
+                h(
+                  'div',
+                  {
+                    onClick: () => setOpenJob(expanded ? '' : j.id),
+                    style: { display: 'flex', gap: 6, alignItems: 'baseline', cursor: 'pointer' },
+                  },
+                  h('span', {
+                    style: {
+                      width: 6, height: 6, borderRadius: '50%', flex: '0 0 auto',
+                      background: running ? C.blue : j.status === 'completed' ? C.green : C.red,
+                    },
+                  }),
+                  h('span', { style: { fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, j.label || j.id),
+                  h('span', { style: { marginLeft: 'auto', color: C.muted, fontSize: 10, flex: '0 0 auto' } },
+                    (running ? '运行 ' + fmtAge(started) : j.status === 'completed' ? '完成' : j.status === 'killed' ? '已停止' : '失败')),
+                ),
+                j.progress ? h('div', { style: { color: C.muted, fontSize: 10, paddingLeft: 12 } }, j.progress) : null,
+                expanded
+                  ? h(
+                      'div',
+                      { style: { paddingLeft: 12, marginTop: 2 } },
+                      h(Row, { label: 'ID', value: j.id || '—' }),
+                      h(Row, { label: '类型', value: j.kind || '—' }),
+                      h(Row, { label: '启动', value: j.startedAt ? new Date(j.startedAt).toLocaleTimeString() : '—' }),
+                      h(Row, { label: '时长', value: started !== null ? fmtAge(started) : '—' }),
+                      h(Row, { label: '输出', value: j.outputTotal ? j.outputTotal + ' B' : '0 B' }),
+                      h(Row, { label: '最近输出', value: j.outputAge !== null ? fmtAge(j.outputAge) + '前' : '未知' }),
+                      h(Row, { label: '详情', value: j.detail || '—' }),
+                    )
+                  : null,
+              );
+            }),
+          )
+        : null;
 
       const panel = h(
         'div',
@@ -386,8 +386,8 @@ window.__ModuleLoader__.load({
             position: 'fixed',
             left: pos.left,
             top: pos.top,
-            width: 340,
-            maxHeight: '70vh',
+            width: 352,
+            maxHeight: '72vh',
             overflow: 'auto',
             zIndex: 2147483000,
             background: C.panel,
@@ -395,11 +395,12 @@ window.__ModuleLoader__.load({
             border: '1px solid ' + C.border,
             borderRadius: 10,
             boxShadow: '0 12px 32px rgba(0,0,0,0.35)',
-            padding: '12px 14px 14px',
+            padding: '12px 14px 12px',
             fontSize: 12,
             lineHeight: 1.6,
           },
         },
+        // 顶部：运行态 + 健康态
         h(
           'div',
           {
@@ -409,227 +410,135 @@ window.__ModuleLoader__.load({
               e.preventDefault();
             },
             title: '按住这里可以拖动',
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 6,
-              marginBottom: 2,
-              cursor: 'move',
-              userSelect: 'none',
-            },
+            style: { display: 'flex', alignItems: 'center', gap: 6, cursor: 'move', userSelect: 'none' },
           },
           h('span', { style: { fontWeight: 600, fontSize: 13 } }, '实况'),
-          h('span', { style: { color: headColor, fontSize: 11 } }, headWord),
-          liveOn && liveRunning && liveSecs !== null
-            ? h('span', { style: { color: headColor, fontSize: 11 } }, liveSecs + ' 秒')
-            : null,
-          liveOn
-            ? h(
-                'span',
-                {
-                  style: {
-                    fontSize: 9,
-                    color: C.muted,
-                    border: '1px solid ' + C.border,
-                    borderRadius: 4,
-                    padding: '0 3px',
-                    lineHeight: '14px',
-                  },
-                  title: '来自运行时内存的实时状态',
-                },
-                '实时',
-              )
+          h('span', { style: { color: healthDef.color, fontSize: 11 } }, runWord),
+          turnSec !== null && liveRunning
+            ? h('span', { style: { color: C.muted, fontSize: 11 } }, fmtAge(turnSec))
             : null,
           h(
             'span',
-            { style: { marginLeft: 'auto', color: C.muted, fontSize: 11 } },
-            sid ? '本会话' : '无会话',
+            {
+              onClick: () => setShowEvidence((v) => !v),
+              style: {
+                fontSize: 10, marginLeft: 4, padding: '0 4px', borderRadius: 4,
+                border: '1px solid ' + healthDef.color, color: healthDef.color, cursor: 'pointer',
+              },
+              title: '点击查看判定依据',
+            },
+            healthDef.word,
           ),
+          h('span', { style: { marginLeft: 'auto', color: C.muted, fontSize: 10 } }, 'v1.2.0-rc.1'),
           h(
             'button',
             {
               onClick: () => setOpen(false),
               title: '关闭',
-              'aria-label': '关闭',
-              style: {
-                border: 'none',
-                background: 'transparent',
-                color: C.muted,
-                cursor: 'pointer',
-                fontSize: 15,
-                lineHeight: 1,
-                padding: '0 2px',
-                fontFamily: 'inherit',
-              },
+              style: { border: 'none', background: 'transparent', color: C.muted, cursor: 'pointer', fontSize: 15, lineHeight: 1, padding: '0 2px' },
             },
             '✕',
           ),
         ),
+
+        showEvidence
+          ? h(Block, { title: '判定依据（观测时间）' }, evidenceList)
+          : null,
+
         h(
           Block,
           {
             index: '1',
-            title: T.doing,
+            title: '进程',
             suffix: h(
               'span',
-              {
-                style: {
-                  color: headColor,
-                  marginLeft: 8,
-                  fontWeight: 500,
-                  fontSize: 12.5,
-                  letterSpacing: 0,
-                },
-              },
-              suffixText,
+              { style: { color: healthDef.color, marginLeft: 6, fontWeight: 400, fontSize: 12.5 } },
+              missing || err
+                ? '无记录'
+                : runState === 'idle'
+                  ? '空闲'
+                  : runWord + (actionSec !== null ? ' ' + fmtAge(actionSec) : ''),
             ),
           },
-          act.state === 'thinking' || act.state === 'idle' || missing
-            ? null
-            : h(
-                'div',
-                { style: { fontWeight: 600 } },
-                doing.detail || doing.title || '-',
-              ),
-          voice
-            ? h(
-                'div',
-                {
-                  style: {
-                    marginTop: 5,
-                    fontSize: 12,
-                    lineHeight: 1.6,
-                    color: voice.source === 'me' ? C.text : C.muted,
-                    fontStyle: voice.source === 'me' ? 'normal' : 'italic',
-                  },
-                },
-                '「' + voice.text + '」',
-              )
+          data && data.doing && data.doing.detail
+            ? h('div', { style: { fontWeight: 600 } }, data.doing.detail)
             : null,
         ),
+
         h(
           Block,
-          { index: '2', title: T.plan },
-          plan.length
+          { index: '2', title: '运行 / 健康' },
+          h(Row, { label: '运行', value: runWord, tone: healthDef.color }),
+          h(Row, { label: '健康', value: healthDef.word, tone: healthDef.color }),
+          h(Row, { label: '本轮', value: turnSec !== null ? '已 ' + fmtAge(turnSec) : '—' }),
+          h(Row, { label: '动作', value: actionSec !== null ? '已 ' + fmtAge(actionSec) : '—' }),
+          h(Row, { label: '日志', value: data && data.lastEventAt ? fmtAge(nowSec(data.lastEventAt)) + '前' : '—' }),
+        ),
+
+        jobSection,
+
+        h(
+          Block,
+          { index: jobRows.length ? '4' : '3', title: '计划' },
+          data && data.plan && data.plan.length
             ? h(
                 'div',
                 null,
-                plan.map((p, i) =>
+                data.plan.map((p, i) =>
                   h(
                     'div',
                     { key: i, style: { display: 'flex', gap: 6, alignItems: 'baseline' } },
-                    h(
-                      'span',
-                      {
-                        style: {
-                          flex: '0 0 auto',
-                          color: p.state === 'done' ? C.green : p.state === 'doing' ? C.blue : C.muted,
-                        },
-                      },
-                      p.state === 'done' ? '✓' : p.state === 'doing' ? '▶' : '·',
-                    ),
+                    h('span', { style: { flex: '0 0 auto', color: p.state === 'done' ? C.green : p.state === 'doing' ? C.blue : C.muted } },
+                      p.state === 'done' ? '✓' : p.state === 'doing' ? '▶' : '·'),
                     h('span', { style: { fontWeight: p.state === 'doing' ? 600 : 400 } }, p.title),
                   ),
                 ),
               )
             : h('div', { style: { color: C.muted } }, '本轮未列步骤'),
         ),
+
         h(
           Block,
-          { index: '3', title: T.faults },
-          errs.length
+          { index: jobRows.length ? '5' : '4', title: '异常' },
+          data && data.errors && data.errors.length
             ? h(
                 'div',
                 null,
-                errs.slice(0, 3).map((e, i) =>
-                  h(
-                    'div',
-                    {
-                      key: i,
-                      style: {
-                        fontSize: 11,
-                        color: e.level === 'error' ? C.red : e.level === 'warn' ? C.amber : C.muted,
-                      },
-                    },
-                    (e.time ? '[' + e.time + '] ' : '') + (e.tool ? e.tool + ' · ' : '') + e.text,
-                  ),
+                data.errors.map((e, i) =>
+                  h('div', { key: i, style: { fontSize: 11, color: e.level === 'error' ? C.red : C.amber } },
+                    (e.time ? '[' + e.time + '] ' : '') + (e.tool ? e.tool + ' · ' : '') + e.text),
                 ),
               )
             : h('div', { style: { color: C.green } }, '无'),
         ),
-        acts.length
+
+        data && data.actions && data.actions.length
           ? h(
               'div',
               { style: { marginTop: 10 } },
               h('div', { style: { fontSize: 10, letterSpacing: '0.12em', color: C.muted, marginBottom: 4 } }, '最近动作'),
-              acts.map((a, i) =>
-                h(
-                  'div',
-                  { key: i, style: { fontSize: 11, color: C.text, opacity: 0.85, marginBottom: 2 } },
-                  (a.time ? a.time + '  ' : '') + (a.verb || a.tool) + (a.arg ? ' · ' + a.arg : ''),
-                ),
+              data.actions.map((a, i) =>
+                h('div', { key: i, style: { fontSize: 11, color: C.text, opacity: 0.85, marginBottom: 2 } },
+                  (a.time ? a.time + '  ' : '') + (a.verb || a.tool) + (a.arg ? ' · ' + a.arg : '')),
               ),
             )
           : null,
-        others.length
-          ? h(
-              Block,
-              { index: '4', title: '其他会话' },
-              others.slice(0, 4).map((s, i) =>
-                h(
-                  'div',
-                  {
-                    key: i,
-                    onClick: openSession ? () => { try { openSession(s.sid); setOpen(false); } catch { /* 忽略 */ } } : undefined,
-                    style: {
-                      fontSize: 11,
-                      padding: '2px 0',
-                      cursor: openSession ? 'pointer' : 'default',
-                    },
-                  },
-                  h(
-                    'div',
-                    { style: { display: 'flex', gap: 6, alignItems: 'baseline' } },
-                    h(
-                      'span',
-                      { style: { color: s.state === 'thinking' ? C.blue : s.state === 'stalled' ? C.amber : C.green, flex: '0 0 auto' } },
-                      STATE_WORD[s.state] || s.state,
-                    ),
-                    h('span', { style: { opacity: 0.9, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.title),
-                    h('span', { style: { color: C.muted, flex: '0 0 auto', marginLeft: 'auto' } }, s.age + 's'),
-                  ),
-                  s.detail
-                    ? h('div', { style: { color: C.muted, paddingLeft: 30, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, s.detail)
-                    : null,
-                ),
-              ),
-            )
-          : null,
+
         h(
           'div',
           {
             style: {
-              marginTop: 10,
-              paddingTop: 6,
-              borderTop: '1px solid ' + C.border,
-              fontSize: 10,
-              color: C.muted,
-              display: 'flex',
-              gap: 6,
-              alignItems: 'baseline',
+              marginTop: 10, paddingTop: 6, borderTop: '1px solid ' + C.border,
+              fontSize: 10, color: C.muted, display: 'flex', gap: 6, alignItems: 'baseline',
             },
           },
           h('span', null, '实况 · by Elysia-JJ'),
-          h(
-            'a',
-            {
-              href: 'https://github.com/Elysia-JJ/dsh-live-status',
-              target: '_blank',
-              rel: 'noreferrer',
-              style: { color: C.muted, textDecoration: 'underline' },
-            },
-            'GitHub',
-          ),
+          h('a', {
+            href: 'https://github.com/Elysia-JJ/dsh-live-status',
+            target: '_blank',
+            rel: 'noreferrer',
+            style: { color: C.muted, textDecoration: 'underline' },
+          }, 'GitHub'),
           h('span', { style: { marginLeft: 'auto' } }, 'MIT'),
         ),
       );

@@ -10,6 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { fileURLToPath } from 'node:url';
 
 const ROOT = path.join(os.homedir(), '.dsh', 'sessions');
 
@@ -66,10 +67,13 @@ function clip(s, n) {
 /** 脱敏：命令/错误里可能出现 token、key、认证头 */
 function redact(s) {
   let out = String(s ?? '');
-  out = out.replace(/(sk|pk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{12,}/g, '<redacted-key>');
-  out = out.replace(/\b(Authorization|Cookie|Set-Cookie)\s*[:=]\s*[^\s"']+/gi, '$1: <redacted>');
-  out = out.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd)\s*[:=]\s*)["']?[^\s"',;]{6,}/gi, '$1<redacted>');
-  out = out.replace(/Bearer\s+[A-Za-z0-9._-]{10,}/g, 'Bearer <redacted>');
+  // 认证头：连 scheme 一起吃掉，避免只替换 scheme 留下 token
+  out = out.replace(/\b(Authorization|Cookie|Set-Cookie)\s*[:=]\s*(?:Bearer|Basic|Token)?\s*[^\s"',;]+/gi, '$1: <redacted>');
+  out = out.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{8,}/g, 'Bearer <redacted>');
+  out = out.replace(/(sk|pk|ghp|gho|github_pat|xox[baprs])[-_][A-Za-z0-9_-]{8,}/g, '<redacted-key>');
+  out = out.replace(/((?:api[_-]?key|token|secret|password|passwd|pwd|access[_-]?key)\s*[:=]\s*)["']?[^\s"',;&]{4,}/gi, '$1<redacted>');
+  // URL 里的 query token / key
+  out = out.replace(/([?&](?:token|key|api_key|apikey|access_token|sig|signature)=)[^&\s"']+/gi, '$1<redacted>');
   return out;
 }
 
@@ -352,9 +356,15 @@ function argsSummary(raw, toolName) {
 function commandWord(cmd) {
   try {
     for (const line of String(cmd).split('\n')) {
-      const t = line.trim();
+      let t = line.trim();
       if (!t) continue;
-      if (/^[A-Za-z_$][\w$]*\s*=/.test(t)) continue;
+      // 反复剥掉行首的变量赋值（含引号值与 && / ; 连接符），再取第一个真正的命令词
+      for (;;) {
+        const next = t.replace(/^[A-Za-z_$][\w$]*\s*=\s*("[^"]*"|'[^']*'|[^\s&;|]+)\s*(?:&&|;|\|)?\s*/, '');
+        if (next === t) break;
+        t = next.trim();
+      }
+      if (!t) continue;
       const tokens = t.replace(/^&\s*/, '').split(/\s+/).filter(Boolean);
       for (const raw of tokens) {
         const tok = raw.replace(/^["']|["']$/g, '');
@@ -489,7 +499,14 @@ function acquireLock() {
   return true;
 }
 
-if (process.argv.includes('once')) {
+export { derive, redact, argsSummary, commandWord };
+
+const invokedDirectly =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (!invokedDirectly) {
+  // 被 import（测试用）：不启动循环
+} else if (process.argv.includes('once')) {
   const n = runOnce();
   console.log('written', n, '->', OUT);
 } else {
